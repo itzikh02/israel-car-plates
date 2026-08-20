@@ -96,7 +96,13 @@ def json_to_message(data):
     is_dead = data.get('is_dead', False)
 
     def clean(val):
-        return str(val).strip() if val is not None and str(val).strip() != "" else None
+        if val is None:
+            return None
+        val_str = str(val).strip()
+        # Treat empty string or zero as 'unknown'
+        if val_str == "" or val_str in ("0", "0.0"):
+            return None
+        return val_str
 
     # עיבוד דגם משולב
     kinuy = clean(basic.get('kinuy_mishari'))
@@ -175,17 +181,6 @@ def json_to_message(data):
 
     # --- רכב כבד / חסר קוד ---
     if is_heavy:
-        mida_kidmi = clean(basic.get('zmig_kidmi'))
-        mida_ahori = clean(basic.get('zmig_ahori'))
-        if mida_kidmi and mida_ahori:
-            tires_val = f"{mida_kidmi} / {mida_ahori}"
-        elif mida_kidmi or mida_ahori:
-            tires_val = mida_kidmi or mida_ahori
-        else:
-            tires_val = ""
-            
-        tires_line = f"🛞 *צמיגים:* {tires_val}\n" if tires_val else ""
-        
         mishkal_kolel = clean(basic.get('mishkal_kolel'))
         mishkal_kolel_line = f"⚖️ *משקל כולל:* {mishkal_kolel} ק\"ג\n" if mishkal_kolel else ""
         
@@ -212,7 +207,6 @@ def json_to_message(data):
             f"{mishkal_kolel_line}"
             f"{mishkal_mitan_line}"
             f"{grira_line}"
-            f"{tires_line}"
             f"{tkina_line}"
             f"📏 *קילומטראז':* `{history}`\n"
             f"{reRegistration}"
