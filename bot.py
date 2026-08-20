@@ -272,7 +272,7 @@ async def check_plate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     user = update.message.from_user
 
     # check if plate is valid (between 6 and 8 numbers)
-    if not plate.isdigit() or len(plate) < 6 or len(plate) > 8:
+    if not plate.isdigit() or len(plate) < 3 or len(plate) > 8:
         await update.message.reply_text(
            " אנא הזן מספר רכב תקין."
         )
