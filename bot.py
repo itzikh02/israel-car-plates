@@ -144,12 +144,7 @@ def json_to_message(data):
 
     # --- אופנוע / דו גלגלי ---
     if is_motorcycle:
-        mida_kidmi = clean(basic.get('mida_zmig_kidmi'))
-        mida_ahori = clean(basic.get('mida_zmig_ahori'))
-        tires_line = (
-            f"🛞 *צמיגים:* {mida_kidmi} / {mida_ahori}\n"
-            if mida_kidmi or mida_ahori else ""
-        )
+        moto_hp = clean(basic.get('hespek')) or "לא ידוע"
         message = (
             f"{dead_banner}"
             f"{vehicle_emoji} *{vehicle_label}* {carId}\n"
@@ -157,11 +152,10 @@ def json_to_message(data):
             f"🏍 *דגם:* {model_display}\n"
             f"{yevu_line}"
             f"🔩 *נפח מנוע:* {clean(engine_capacity) or 'לא ידוע'} סמ\"ק\n"
-            f"🐎 *כוח סוס:* {horse_power} כ\"ס\n"
+            f"🐎 *כוח סוס:* {moto_hp} כ\"ס\n"
             f"📅 *שנת ייצור:* `{clean(basic.get('shnat_yitzur')) or 'לא ידוע'}`\n"
             f"⛽ *סוג דלק:* {clean(basic.get('sug_delek_nm')) or 'לא ידוע'}\n"
             f"👤 *בעלות:* {clean(basic.get('baalut')) or 'לא ידוע'}\n"
-            f"{tires_line}"
             f"{reRegistration}"
             f"\nהופק על ידי @israelcarplatesbot"
         )
