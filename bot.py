@@ -179,6 +179,21 @@ def json_to_message(data):
         )
         return message
 
+    # --- בנה מקטע נתוני רכב ציבורי (מצורף לכל רכב שנמצא גם ב-public, למשל מוניות) ---
+    public_section = ""
+    if is_public:
+        tokef_pub = clean(public_data.get('tokef_dt'))
+        bitul_pub = clean(public_data.get('bitul_nm'))
+        mispar_mekomot_pub = clean(public_data.get('mispar_mekomot'))
+        pub_sug = clean(public_data.get('sug_rechev_nm'))
+        public_section = (
+            f"\n🚌 *נתוני רכב ציבורי:*\n"
+            + (f"📋 *סוג:* {pub_sug}\n" if pub_sug else "")
+            + (f"💺 *מספר מקומות:* {mispar_mekomot_pub}\n" if mispar_mekomot_pub else "")
+            + (f"📝 *תוקף רישיון:* `{tokef_pub}`\n" if tokef_pub else "")
+            + (f"🔴 *סטטוס ביטול:* {bitul_pub}\n" if bitul_pub else "")
+        )
+
     # --- רכב כבד / חסר קוד ---
     if is_heavy:
         mishkal_kolel = clean(basic.get('mishkal_kolel'))
@@ -192,6 +207,9 @@ def json_to_message(data):
         
         tkina = clean(basic.get('tkina_EU'))
         tkina_line = f"🇪🇺 *תקינה:* {tkina}\n" if tkina else ""
+
+        mispar_mekomot = clean(basic.get('mispar_mekomot'))
+        mispar_mekomot_line = f"💺 *מספר מקומות:* {mispar_mekomot}\n" if mispar_mekomot else ""
 
         message = (
             f"{dead_banner}"
@@ -208,29 +226,21 @@ def json_to_message(data):
             f"{mishkal_mitan_line}"
             f"{grira_line}"
             f"{tkina_line}"
+            f"{mispar_mekomot_line}"
             f"📏 *קילומטראז':* `{history}`\n"
             f"{reRegistration}"
             f"♿ *תו נכה:* {disabled}\n"
+            f"{public_section}"
             f"\nהופק על ידי @israelcarplatesbot"
         )
         return message
 
-    # --- בנה מקטע נתוני רכב ציבורי (מצורף לכל רכב שנמצא גם ב-public, למשל מוניות) ---
-    public_section = ""
-    if is_public:
-        tokef_pub = clean(public_data.get('tokef_dt'))
-        bitul_pub = clean(public_data.get('bitul_nm'))
-        mispar_mekomot = clean(public_data.get('mispar_mekomot'))
-        pub_sug = clean(public_data.get('sug_rechev_nm'))
-        public_section = (
-            f"\n🚌 *נתוני רכב ציבורי:*\n"
-            + (f"📋 *סוג:* {pub_sug}\n" if pub_sug else "")
-            + (f"💺 *מספר מקומות:* {mispar_mekomot}\n" if mispar_mekomot else "")
-            + (f"📝 *תוקף רישיון:* `{tokef_pub}`\n" if tokef_pub else "")
-            + (f"🔴 *סטטוס ביטול:* {bitul_pub}\n" if bitul_pub else "")
-        )
+
 
     # --- רכב פרטי / מסחרי (כולל מוניות שנמצאות גם ב-public) ---
+    mispar_mekomot_private = clean(basic.get('mispar_mekomot'))
+    mispar_mekomot_private_line = f"💺 *מספר מקומות:* {mispar_mekomot_private}\n" if mispar_mekomot_private else ""
+
     message = (
         f"{dead_banner}"
         f"{vehicle_emoji} *{vehicle_label}* {carId}\n"
@@ -244,6 +254,7 @@ def json_to_message(data):
         f"🛣 *תאריך עלייה לכביש:* `{clean(basic.get('moed_aliya_lakvish')) or 'לא ידוע'}`\n"
         f"🎨 *צבע:* {clean(basic.get('tzeva_rechev')) or 'לא ידוע'}\n"
         f"⛽ *סוג דלק:* {clean(basic.get('sug_delek_nm')) or 'לא ידוע'}\n"
+        f"{mispar_mekomot_private_line}"
         f"👤 *בעלות:* {clean(basic.get('baalut')) or 'לא ידוע'}\n"
         f"📝 *תוקף רישום:* `{clean(basic.get('tokef_dt')) or 'לא ידוע'}`\n"
         f"🔍 *מבחן אחרון:* `{clean(basic.get('mivchan_acharon_dt')) or 'לא ידוע'}`\n"
