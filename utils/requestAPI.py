@@ -9,7 +9,8 @@ ENDPOINTS = {
     "special_import": "03adc637-b6fe-402b-9937-7c3d3afc9140",
     "dead_cars": "851ecab1-0622-4dbe-a6c7-f950cf82abf9",
     "motorcycle": "bf9df4e2-d90d-4c0a-a400-19e15af8e95f",
-    "public": "cf29862d-ca25-4691-84f6-1be60dcb4a1e"
+    "public": "cf29862d-ca25-4691-84f6-1be60dcb4a1e",
+    "heavy": "cd3acc5c-03c3-4c89-9c54-d40f93c0d790"
 }
 
 BASE_URL = "https://data.gov.il/api/3/action/datastore_search"
@@ -53,6 +54,7 @@ async def getData(car_number):
             "history": fetch(session, ENDPOINTS["history"], car_number),
             "disabled": fetch(session, ENDPOINTS["disabled"], car_number),
             "special": fetch(session, ENDPOINTS["special_import"], car_number),
+            "heavy": fetch(session, ENDPOINTS["heavy"], car_number),
             "motorcycle": fetch(session, ENDPOINTS["motorcycle"], car_number),
             "public": fetch(session, ENDPOINTS["public"], car_number),
         }
@@ -62,11 +64,14 @@ async def getData(car_number):
         res_dict = dict(zip(tasks.keys(), results))
 
         # Determine which basic info to use:
-        # Priority: basic (private cars) > special_import > motorcycle > public
+        # Priority: basic (private cars) > special_import > heavy > motorcycle > public
         # Track vehicle_type so the bot can render the correct template
         if res_dict["basic"] or res_dict["special"]:
             basic_res = res_dict["basic"] or res_dict["special"]
             vehicle_type = "private"
+        elif res_dict["heavy"]:
+            basic_res = res_dict["heavy"]
+            vehicle_type = "heavy"
         elif res_dict["motorcycle"]:
             basic_res = res_dict["motorcycle"]
             vehicle_type = "motorcycle"
@@ -97,6 +102,7 @@ async def getData(car_number):
             "model": model_res,
             "vehicle_type": vehicle_type,
             "special_import": res_dict["special"] if not res_dict["basic"] else None,
+            "heavy": res_dict["heavy"],
             "motorcycle": res_dict["motorcycle"],
             "public": res_dict["public"],
             "kilometers": res_dict["history"].get('kilometer_test_aharon') if res_dict["history"] else None,

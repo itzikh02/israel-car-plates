@@ -128,6 +128,7 @@ def json_to_message(data):
     # זיהוי סוג הרכב לפי vehicle_type שהוחזר מה-API
     vehicle_type = data.get('vehicle_type', 'private')
     is_motorcycle = vehicle_type == 'motorcycle'
+    is_heavy = vehicle_type == 'heavy'
     public_data = data.get('public') or {}
     is_public = bool(public_data)
 
@@ -138,6 +139,9 @@ def json_to_message(data):
     elif vehicle_type == 'public':
         vehicle_emoji = "🚌"
         vehicle_label = "תוצאות בדיקה לרכב ציבורי:"
+    elif is_heavy:
+        vehicle_emoji = "🚛"
+        vehicle_label = "תוצאות בדיקה לרכב כבד / חסר קוד:"
     else:
         vehicle_emoji = "🚗"
         vehicle_label = "תוצאות בדיקה לרכב:"
@@ -165,6 +169,54 @@ def json_to_message(data):
             f"⛽ *סוג דלק:* {clean(basic.get('sug_delek_nm')) or 'לא ידוע'}\n"
             f"👤 *בעלות:* {clean(basic.get('baalut')) or 'לא ידוע'}\n"
             f"{reRegistration}"
+            f"\nהופק על ידי @israelcarplatesbot"
+        )
+        return message
+
+    # --- רכב כבד / חסר קוד ---
+    if is_heavy:
+        mida_kidmi = clean(basic.get('zmig_kidmi'))
+        mida_ahori = clean(basic.get('zmig_ahori'))
+        if mida_kidmi and mida_ahori:
+            tires_val = f"{mida_kidmi} / {mida_ahori}"
+        elif mida_kidmi or mida_ahori:
+            tires_val = mida_kidmi or mida_ahori
+        else:
+            tires_val = ""
+            
+        tires_line = f"🛞 *צמיגים:* {tires_val}\n" if tires_val else ""
+        
+        mishkal_kolel = clean(basic.get('mishkal_kolel'))
+        mishkal_kolel_line = f"⚖️ *משקל כולל:* {mishkal_kolel} ק\"ג\n" if mishkal_kolel else ""
+        
+        mishkal_mitan = clean(basic.get('mishkal_mitan_harama'))
+        mishkal_mitan_line = f"📦 *כושר העמסה:* {mishkal_mitan} ק\"ג\n" if mishkal_mitan else ""
+        
+        grira = clean(basic.get('grira_nm'))
+        grira_line = f"🔗 *גרירה:* {grira}\n" if grira else ""
+        
+        tkina = clean(basic.get('tkina_EU'))
+        tkina_line = f"🇪🇺 *תקינה:* {tkina}\n" if tkina else ""
+
+        message = (
+            f"{dead_banner}"
+            f"{vehicle_emoji} *{vehicle_label}* {carId}\n"
+            f"🏭 *יצרן:* {clean(basic.get('tozeret_nm')) or 'לא ידוע'}\n"
+            f"🚛 *דגם:* {model_display}\n"
+            f"⚙️ *מנוע:* {clean(basic.get('degem_manoa')) or 'לא ידוע'}\n"
+            f"🔩 *נפח מנוע:* {clean(engine_capacity) or 'לא ידוע'} סמ\"ק\n"
+            f"🐎 *כוח סוס:* {horse_power} כ\"ס\n"
+            f"📅 *שנת ייצור:* `{clean(basic.get('shnat_yitzur')) or 'לא ידוע'}`\n"
+            f"🛣 *תאריך עלייה לכביש:* `{clean(basic.get('moed_aliya_lakvish')) or 'לא ידוע'}`\n"
+            f"⛽ *סוג דלק:* {clean(basic.get('sug_delek_nm')) or 'לא ידוע'}\n"
+            f"{mishkal_kolel_line}"
+            f"{mishkal_mitan_line}"
+            f"{grira_line}"
+            f"{tires_line}"
+            f"{tkina_line}"
+            f"📏 *קילומטראז':* `{history}`\n"
+            f"{reRegistration}"
+            f"♿ *תו נכה:* {disabled}\n"
             f"\nהופק על ידי @israelcarplatesbot"
         )
         return message
