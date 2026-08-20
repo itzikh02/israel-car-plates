@@ -12,7 +12,25 @@ ENDPOINTS = {
 
 BASE_URL = "https://data.gov.il/api/3/action/datastore_search"
 
-async def fetch(session, resource_id, query, limit=1):
+import json
+
+async def fetch(session, resource_id, car_number, limit=1):
+    """Fetch a record by exact mispar_rechev using filters (avoids false positives from full-text search)."""
+    filters = json.dumps({"mispar_rechev": int(car_number)})
+    url = f"{BASE_URL}?resource_id={resource_id}&filters={filters}&limit={limit}"
+    try:
+        async with session.get(url, timeout=10) as response:
+            if response.status == 200:
+                data = await response.json()
+                records = data.get("result", {}).get("records", [])
+                return records[0] if records else None
+            return None
+    except Exception as e:
+        print(f"Error fetching {resource_id}: {e}")
+        return None
+
+async def fetch_by_text(session, resource_id, query, limit=1):
+    """Fetch a record using full-text search (used for models lookup by degem_nm)."""
     url = f"{BASE_URL}?resource_id={resource_id}&q={query}&limit={limit}"
     try:
         async with session.get(url, timeout=10) as response:
@@ -55,7 +73,7 @@ async def getData(car_number):
         degem_nm = basic_res.get("degem_nm")
         model_res = None
         if degem_nm:
-            model_res = await fetch(session, ENDPOINTS["models"], degem_nm)
+            model_res = await fetch_by_text(session, ENDPOINTS["models"], degem_nm)
 
         return {
             "basic": basic_res,
