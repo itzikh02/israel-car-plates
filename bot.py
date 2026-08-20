@@ -144,7 +144,15 @@ def json_to_message(data):
 
     # --- אופנוע / דו גלגלי ---
     if is_motorcycle:
-        moto_hp = clean(basic.get('hespek')) or "לא ידוע"
+        hespek_kw = basic.get('hespek')
+        if hespek_kw is not None:
+            try:
+                hp_val = round(float(hespek_kw) * 1.34102)
+                moto_hp = f"{hp_val} כ\"ס ({int(hespek_kw)} kW)"
+            except (ValueError, TypeError):
+                moto_hp = "לא ידוע"
+        else:
+            moto_hp = "לא ידוע"
         message = (
             f"{dead_banner}"
             f"{vehicle_emoji} *{vehicle_label}* {carId}\n"
@@ -152,7 +160,7 @@ def json_to_message(data):
             f"🏍 *דגם:* {model_display}\n"
             f"{yevu_line}"
             f"🔩 *נפח מנוע:* {clean(engine_capacity) or 'לא ידוע'} סמ\"ק\n"
-            f"🐎 *כוח סוס:* {moto_hp} כ\"ס\n"
+            f"🐎 *כוח סוס:* {moto_hp}\n"
             f"📅 *שנת ייצור:* `{clean(basic.get('shnat_yitzur')) or 'לא ידוע'}`\n"
             f"⛽ *סוג דלק:* {clean(basic.get('sug_delek_nm')) or 'לא ידוע'}\n"
             f"👤 *בעלות:* {clean(basic.get('baalut')) or 'לא ידוע'}\n"
