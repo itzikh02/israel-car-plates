@@ -125,9 +125,67 @@ def json_to_message(data):
     engine_capacity = model.get('nefah_manoa') or basic.get('nefach_manoa')
     horse_power = model.get('koah_sus') or "לא ידוע"
 
+    # זיהוי סוג הרכב לפי vehicle_type שהוחזר מה-API
+    vehicle_type = data.get('vehicle_type', 'private')
+    is_motorcycle = vehicle_type == 'motorcycle'
+    public_data = data.get('public') or {}
+    is_public = bool(public_data)
+
+    # אמוג'י כותרת
+    if is_motorcycle:
+        vehicle_emoji = "🏍"
+        vehicle_label = "תוצאות בדיקה לאופנוע:"
+    elif vehicle_type == 'public':
+        vehicle_emoji = "🚌"
+        vehicle_label = "תוצאות בדיקה לרכב ציבורי:"
+    else:
+        vehicle_emoji = "🚗"
+        vehicle_label = "תוצאות בדיקה לרכב:"
+
+    # --- אופנוע / דו גלגלי ---
+    if is_motorcycle:
+        mida_kidmi = clean(basic.get('mida_zmig_kidmi'))
+        mida_ahori = clean(basic.get('mida_zmig_ahori'))
+        tires_line = (
+            f"🛞 *צמיגים:* {mida_kidmi} / {mida_ahori}\n"
+            if mida_kidmi or mida_ahori else ""
+        )
+        message = (
+            f"{dead_banner}"
+            f"{vehicle_emoji} *{vehicle_label}* {carId}\n"
+            f"🏭 *יצרן:* {clean(basic.get('tozeret_nm')) or 'לא ידוע'}\n"
+            f"🏍 *דגם:* {model_display}\n"
+            f"{yevu_line}"
+            f"🔩 *נפח מנוע:* {clean(engine_capacity) or 'לא ידוע'} סמ\"ק\n"
+            f"🐎 *כוח סוס:* {horse_power} כ\"ס\n"
+            f"📅 *שנת ייצור:* `{clean(basic.get('shnat_yitzur')) or 'לא ידוע'}`\n"
+            f"⛽ *סוג דלק:* {clean(basic.get('sug_delek_nm')) or 'לא ידוע'}\n"
+            f"👤 *בעלות:* {clean(basic.get('baalut')) or 'לא ידוע'}\n"
+            f"{tires_line}"
+            f"{reRegistration}"
+            f"\nהופק על ידי @israelcarplatesbot"
+        )
+        return message
+
+    # --- בנה מקטע נתוני רכב ציבורי (מצורף לכל רכב שנמצא גם ב-public, למשל מוניות) ---
+    public_section = ""
+    if is_public:
+        tokef_pub = clean(public_data.get('tokef_dt'))
+        bitul_pub = clean(public_data.get('bitul_nm'))
+        mispar_mekomot = clean(public_data.get('mispar_mekomot'))
+        pub_sug = clean(public_data.get('sug_rechev_nm'))
+        public_section = (
+            f"\n🚌 *נתוני רכב ציבורי:*\n"
+            + (f"📋 *סוג:* {pub_sug}\n" if pub_sug else "")
+            + (f"💺 *מספר מקומות:* {mispar_mekomot}\n" if mispar_mekomot else "")
+            + (f"📝 *תוקף רישיון:* `{tokef_pub}`\n" if tokef_pub else "")
+            + (f"🔴 *סטטוס ביטול:* {bitul_pub}\n" if bitul_pub else "")
+        )
+
+    # --- רכב פרטי / מסחרי (כולל מוניות שנמצאות גם ב-public) ---
     message = (
         f"{dead_banner}"
-        f"🚗 *תוצאות בדיקה לרכב:* {carId}\n"
+        f"{vehicle_emoji} *{vehicle_label}* {carId}\n"
         f"🏭 *יצרן:* {clean(basic.get('tozeret_nm')) or 'לא ידוע'}\n"
         f"🚘 *דגם:* {model_display}\n"
         f"{yevu_line}"
@@ -143,8 +201,9 @@ def json_to_message(data):
         f"🔍 *מבחן אחרון:* `{clean(basic.get('mivchan_acharon_dt')) or 'לא ידוע'}`\n"
         f"📏 *קילומטראז':* `{history}`\n"
         f"{reRegistration}"
-        f"♿ *תו נכה:* {disabled}\n\n"
-        f"הופק על ידי @israelcarplatesbot"
+        f"♿ *תו נכה:* {disabled}\n"
+        f"{public_section}"
+        f"\nהופק על ידי @israelcarplatesbot"
     )
 
     return message
