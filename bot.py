@@ -1,6 +1,8 @@
 import os
+import sys
 from dotenv import load_dotenv
 from telegram import Update
+from telegram import error as telegram_error
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -9,6 +11,7 @@ from telegram.ext import (
     ContextTypes,
 )
 
+import asyncio
 import sqlite3
 import datetime
 from utils.requestAPI import getData
@@ -37,14 +40,32 @@ conn.close()
 
 
 # send logs to file and to logs channel
+# NOTE: this function must never raise — callers rely on it being safe
 async def add_log(log, log_file, context: ContextTypes.DEFAULT_TYPE):
     now = datetime.datetime.now()
     log = f"{now.strftime('%Y-%m-%d %H:%M:%S')} {log}"
     with open(f"./logs/{log_file}.log", "a") as f:
         f.write(log + "\n")
-    
-    # send the log to the logs channel
-    await context.bot.send_message(chat_id=LOGS_CHANNEL_ID, text=log, parse_mode="Markdown", disable_notification=True)
+
+    # Send the log to the logs channel — handle rate limits and other errors gracefully
+    try:
+        await context.bot.send_message(
+            chat_id=LOGS_CHANNEL_ID, text=log,
+            parse_mode="Markdown", disable_notification=True
+        )
+    except telegram_error.RetryAfter as e:
+        # Flood control hit — wait and retry once, then give up
+        await asyncio.sleep(e.retry_after + 1)
+        try:
+            await context.bot.send_message(
+                chat_id=LOGS_CHANNEL_ID, text=log,
+                parse_mode="Markdown", disable_notification=True
+            )
+        except Exception:
+            pass  # Give up silently; message is already written to file
+    except Exception as e:
+        # Channel unreachable etc. — log to stderr, never crash the caller
+        print(f"[add_log] Failed to send log to channel: {e}", flush=True)
 
 # /start function
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -180,10 +201,49 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         users = cursor.fetchall()
 
     # Send the message to all the users
+    # 50 ms gap between messages keeps us well within Telegram's flood limits
+    sent_count = 0
+    blocked_users = []
+    failed_users = []
     for user in users:
-        await context.bot.send_message(chat_id=user["id"], text=message, parse_mode="Markdown")
+        try:
+            await context.bot.send_message(chat_id=user["id"], text=message, parse_mode="Markdown")
+            sent_count += 1
+        except telegram_error.Forbidden:
+            # Blocked or deactivated account — mark for removal, log later in bulk
+            blocked_users.append(user["id"])
+        except telegram_error.RetryAfter as e:
+            # Hit flood control mid-broadcast — wait, then retry this user once
+            await asyncio.sleep(e.retry_after + 1)
+            try:
+                await context.bot.send_message(chat_id=user["id"], text=message, parse_mode="Markdown")
+                sent_count += 1
+            except Exception:
+                failed_users.append(user["id"])
+        except Exception:
+            failed_users.append(user["id"])
+        await asyncio.sleep(0.05)  # ~20 msg/sec — safely under Telegram's 30 msg/sec limit
 
-    await update.message.reply_text(f"Broadcast message sent to {len(users)} users.")
+    # Remove blocked/deactivated users from the DB
+    if blocked_users:
+        with sqlite3.connect("./db/users.db") as conn:
+            cursor = conn.cursor()
+            cursor.executemany("DELETE FROM users WHERE id = ?", [(uid,) for uid in blocked_users])
+            conn.commit()
+
+    # One summary log instead of one log per bad user (avoids spamming the channel)
+    summary = (
+        f"Broadcast complete: {sent_count}/{len(users)} sent."
+        + (f" Removed {len(blocked_users)} blocked/deactivated." if blocked_users else "")
+        + (f" {len(failed_users)} other failures." if failed_users else "")
+    )
+    await add_log(summary, "broadcast", context)
+
+    await update.message.reply_text(
+        f"Broadcast sent to {sent_count}/{len(users)} users."
+        + (f" Removed {len(blocked_users)} blocked/deactivated user(s)." if blocked_users else "")
+        + (f" {len(failed_users)} failed." if failed_users else "")
+    )
 
 # /beta admin command to test broadcast messages 
 async def beta(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -196,6 +256,57 @@ async def beta(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     await context.bot.send_message(chat_id=ADMIN_ID, text=message, parse_mode="Markdown")
+
+
+# /cleanup admin command - remove users who have blocked the bot from the DB
+async def cleanup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if str(update.message.from_user.id) != str(ADMIN_ID):
+        return
+
+    with sqlite3.connect("./db/users.db") as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM users")
+        users = cursor.fetchall()
+
+    await update.message.reply_text(f"Checking {len(users)} users...")
+
+    blocked_users = []
+    for user in users:
+        try:
+            await context.bot.send_chat_action(chat_id=user["id"], action="typing")
+        except telegram_error.Forbidden:
+            blocked_users.append(user["id"])
+        except Exception:
+            pass  # Network issues etc. — don't remove
+
+    if blocked_users:
+        with sqlite3.connect("./db/users.db") as conn:
+            cursor = conn.cursor()
+            cursor.executemany("DELETE FROM users WHERE id = ?", [(uid,) for uid in blocked_users])
+            conn.commit()
+        await add_log(f"Cleanup removed {len(blocked_users)} blocked user(s) from DB.", "broadcast", context)
+
+    await update.message.reply_text(
+        f"✅ Cleanup done. Removed {len(blocked_users)} blocked user(s) out of {len(users)} total."
+    )
+
+
+# Error handler — catches unhandled exceptions during updates
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    error = context.error
+    if isinstance(error, telegram_error.Conflict):
+        print(
+            "[ERROR] Conflict: Another bot instance is already running. "
+            "Make sure only one instance of bot.py is active and try again."
+        )
+        sys.exit(1)
+    if isinstance(error, telegram_error.RetryAfter):
+        # Already handled at the call site — skip logging to avoid a flood-control loop
+        print(f"[error_handler] RetryAfter skipped: {error}", flush=True)
+        return
+    # Log all other unexpected errors
+    await add_log(f"Unhandled error: {error}", "errors", context)
 
 
 # Main function to set up and start the bot
@@ -211,9 +322,13 @@ def main():
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("broadcast", broadcast))
     application.add_handler(CommandHandler("beta", beta))
+    application.add_handler(CommandHandler("cleanup", cleanup))
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, check_plate)
     )
+
+    # Register the global error handler
+    application.add_error_handler(error_handler)
 
     # Start the bot
     application.run_polling()
