@@ -17,12 +17,16 @@ BASE_URL = "https://data.gov.il/api/3/action/datastore_search"
 
 import json
 
-async def fetch(session, resource_id, car_number, limit=1):
-    """Fetch a record by exact mispar_rechev using filters (avoids false positives from full-text search)."""
-    filters = json.dumps({"mispar_rechev": int(car_number)})
-    url = f"{BASE_URL}?resource_id={resource_id}&filters={filters}&limit={limit}"
+async def fetch(session, resource_id, car_number, limit=1, field="mispar_rechev"):
+    """Fetch a record by exact plate number using filters (avoids false positives from full-text search).
+    `field` is the plate column name, which differs between resources (e.g. disabled uses "MISPAR RECHEV")."""
+    params = {
+        "resource_id": resource_id,
+        "filters": json.dumps({field: int(car_number)}),
+        "limit": limit,
+    }
     try:
-        async with session.get(url, timeout=10) as response:
+        async with session.get(BASE_URL, params=params, timeout=10) as response:
             if response.status == 200:
                 data = await response.json()
                 records = data.get("result", {}).get("records", [])
@@ -52,7 +56,7 @@ async def getData(car_number):
         tasks = {
             "basic": fetch(session, ENDPOINTS["basic"], car_number),
             "history": fetch(session, ENDPOINTS["history"], car_number),
-            "disabled": fetch(session, ENDPOINTS["disabled"], car_number),
+            "disabled": fetch(session, ENDPOINTS["disabled"], car_number, field="MISPAR RECHEV"),
             "special": fetch(session, ENDPOINTS["special_import"], car_number),
             "heavy": fetch(session, ENDPOINTS["heavy"], car_number),
             "motorcycle": fetch(session, ENDPOINTS["motorcycle"], car_number),
@@ -107,5 +111,6 @@ async def getData(car_number):
             "public": res_dict["public"],
             "kilometers": res_dict["history"].get('kilometer_test_aharon') if res_dict["history"] else None,
             "is_disabled": 1 if res_dict["disabled"] else 0,
+            "disabled": res_dict["disabled"],
             "is_dead": is_dead
         }

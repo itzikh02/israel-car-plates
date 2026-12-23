@@ -126,6 +126,27 @@ def json_to_message(data):
     carId = str(basic.get('mispar_rechev', ''))
     history = f"{data.get('kilometers')} ק\"מ" if data.get('kilometers') is not None else "לא ידוע"
     disabled = "כן" if data.get('is_disabled') == 1 else "לא"
+    disabled_rec = data.get('disabled') or {}
+    if disabled_rec:
+        # SUG TAV: 1 = תג רגיל, 2 = תג כיסא גלגלים (לא מתועד רשמית במאגר)
+        sug_tav_map = {1: "רגיל", 2: "כיסא גלגלים"}
+        sug_tav = disabled_rec.get('SUG TAV')
+        try:
+            sug_tav = int(sug_tav) if sug_tav is not None else None
+        except (ValueError, TypeError):
+            pass
+        sug_tav_label = sug_tav_map.get(sug_tav, str(sug_tav) if sug_tav is not None else None)
+        # TAARICH HAFAKAT TAG: YYYYMMDD -> DD/MM/YYYY
+        tag_date = str(disabled_rec.get('TAARICH HAFAKAT TAG') or '').split('.')[0]
+        if len(tag_date) == 8 and tag_date.isdigit():
+            tag_date = f"{tag_date[6:8]}/{tag_date[4:6]}/{tag_date[0:4]}"
+        extras = []
+        if sug_tav_label:
+            extras.append(f"סוג: {sug_tav_label}")
+        if tag_date:
+            extras.append(f"הופק: `{tag_date}`")
+        if extras:
+            disabled = f"כן ({', '.join(extras)})"
     reRegistration = "⚠️ *רכב רשום מחדש* ⚠️\n" if carId.startswith("9") and carId.endswith("01") else ''
 
     engine_capacity = model.get('nefah_manoa') or basic.get('nefach_manoa')
