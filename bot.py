@@ -24,6 +24,7 @@ from utils.vision import (
     extract_plates_from_image,
     format_plate,
     is_vision_enabled,
+    MAX_IMAGE_BYTES,
     VisionError,
     VisionRateLimitError,
     VisionTimeoutError,
@@ -86,7 +87,9 @@ async def add_log(log, log_file, context: ContextTypes.DEFAULT_TYPE):
 
 # /start function
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    
+    if update.message is None:
+        return
+
     # add user to the db using with statement
     with sqlite3.connect("./db/users.db") as conn:
         cursor = conn.cursor()
@@ -104,6 +107,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+
+
+def _is_admin(user_id) -> bool:
+    return bool(ADMIN_ID) and user_id is not None and str(user_id) == str(ADMIN_ID)
+
+
+def _is_valid_plate(plate_str: str) -> bool:
+    return isinstance(plate_str, str) and plate_str.isdigit() and 3 <= len(plate_str) <= 8
 
 
 async def _send_markdown(bot, chat_id, message):
@@ -141,7 +152,7 @@ async def check_plate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     user = update.message.from_user
 
     # check if plate is valid (between 3 and 8 digits)
-    if not plate.isdigit() or len(plate) < 3 or len(plate) > 8:
+    if not _is_valid_plate(plate):
         await update.message.reply_text(
            " אנא הזן מספר רכב תקין."
         )
@@ -177,8 +188,11 @@ async def check_plate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def on_view_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     try:
-        _, plate, view = query.data.split("|", 2)
-        plate = int(plate)
+        _, plate_str, view = query.data.split("|", 2)
+        if not _is_valid_plate(plate_str):
+            await query.answer()
+            return
+        plate = int(plate_str)
     except (ValueError, AttributeError):
         await query.answer()
         return
@@ -208,6 +222,9 @@ async def on_pick_plate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     query = update.callback_query
     try:
         _, plate_str = query.data.split("|", 1)
+        if not _is_valid_plate(plate_str):
+            await query.answer()
+            return
         plate = int(plate_str)
     except (ValueError, AttributeError):
         await query.answer()
@@ -272,8 +289,16 @@ async def check_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await add_log(f"User {user.username} ({user.id}) sent a photo, but GEMINI_API_KEY is not configured.", "vision", context)
         return
 
+    # Ignore extra photos in the same Telegram album (media group) to avoid quota burn & spam
+    if vision_usage.is_duplicate_media_group(getattr(update.message, "media_group_id", None)):
+        return
+
     photo = update.message.photo[-1]
-    is_admin = str(user.id) == str(ADMIN_ID)
+    if getattr(photo, "file_size", None) and photo.file_size > MAX_IMAGE_BYTES:
+        await update.message.reply_text("התמונה גדולה מדי לעיבוד. שלח תמונה קטנה יותר או את מספר הרכב כטקסט.")
+        return
+
+    is_admin = _is_admin(user.id)
     cached_plates = vision_usage.get_cached_plates(photo.file_unique_id)
 
     if cached_plates is not None:
@@ -281,27 +306,29 @@ async def check_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         status_msg = await update.message.reply_text("🔍 בודק נתוני רכב...")
         from_cache = True
     else:
-        decision = vision_usage.check_quota(user.id, is_admin=is_admin)
+        decision = vision_usage.reserve_quota(user.id, is_admin=is_admin)
         if not decision.allowed:
             vision_usage.record(user.id, status="rate_limited")
             if decision.reason == "global_daily":
-                await update.message.reply_text(
-                    "זיהוי תמונות מושהה זמנית עד מחר עקב עומס. בינתיים ניתן להמשיך לשלוח מספר רכב כטקסט 🚗"
-                )
                 await _send_daily_alert_if_needed(context)
-            elif decision.reason == "user_minute":
-                await update.message.reply_text(
-                    "שלחת יותר מדי תמונות בדקה האחרונה. המתן רגע ונסה שוב, או שלח את מספר הרכב כטקסט."
+            if vision_usage.should_notify_rate_limit(user.id):
+                if decision.reason == "global_daily":
+                    await update.message.reply_text(
+                        "זיהוי תמונות מושהה זמנית עד מחר עקב עומס. בינתיים ניתן להמשיך לשלוח מספר רכב כטקסט 🚗"
+                    )
+                elif decision.reason == "user_minute":
+                    await update.message.reply_text(
+                        "שלחת יותר מדי תמונות בדקה האחרונה. המתן רגע ונסה שוב, או שלח את מספר הרכב כטקסט."
+                    )
+                else:
+                    await update.message.reply_text(
+                        "הגעת למגבלת התמונות היומית. ניתן להמשיך לבדוק רכבים על ידי שליחת מספר הרכב כטקסט 🚗"
+                    )
+                await add_log(
+                    f"User {user.username} ({user.id}) hit vision rate limit ({decision.reason}).",
+                    "vision",
+                    context,
                 )
-            else:
-                await update.message.reply_text(
-                    "הגעת למגבלת התמונות היומית. ניתן להמשיך לבדוק רכבים על ידי שליחת מספר הרכב כטקסט 🚗"
-                )
-            await add_log(
-                f"User {user.username} ({user.id}) hit vision rate limit ({decision.reason}).",
-                "vision",
-                context,
-            )
             return
 
         status_msg = await update.message.reply_text("🔍 מזהה לוחית מהתמונה...")
@@ -326,6 +353,8 @@ async def check_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await add_log(f"Vision error for user {user.username} ({user.id}): {e}", "vision", context)
             await _send_daily_alert_if_needed(context)
             return
+        finally:
+            vision_usage.release_quota(user.id)
 
         plates = result["plates"]
         vision_usage.cache_plates(photo.file_unique_id, plates)
@@ -405,7 +434,7 @@ async def check_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 # /stats admin command - Gemini Vision usage and cost summary
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if str(update.message.from_user.id) != str(ADMIN_ID):
+    if update.message is None or not _is_admin(update.message.from_user.id):
         return
     await update.message.reply_text(
         vision_usage.format_stats_html(),
@@ -415,9 +444,11 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 # /broadcast admin command - send a broadcast message to all users
 async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message is None:
+        return
     message = " ".join(context.args)
     message = message.replace("\\n", "\n")  # Replace literal "\n" with a newline
-    if str(update.message.from_user.id) != str(ADMIN_ID):
+    if not _is_admin(update.message.from_user.id):
         log = f"Unauthorized user {update.message.from_user.username} ({update.message.from_user.id}) tried to send a broadcast message: {message}"
         await add_log(log, "security", context)
         await update.message.forward(LOGS_CHANNEL_ID, disable_notification=True)
@@ -477,9 +508,11 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 # /beta admin command to test broadcast messages 
 async def beta(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message is None:
+        return
     message = " ".join(context.args)
     message = message.replace("\\n", "\n")  # Replace literal "\n" with a newline
-    if str(update.message.from_user.id) != str(ADMIN_ID):
+    if not _is_admin(update.message.from_user.id):
         log = f"Unauthorized user {update.message.from_user.username} ({update.message.from_user.id}) tried to send a broadcast message: {message}"
         await add_log(log, "security", context)
         await update.message.forward(LOGS_CHANNEL_ID, disable_notification=True)
@@ -490,7 +523,7 @@ async def beta(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 # /cleanup admin command - remove users who have blocked the bot from the DB
 async def cleanup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if str(update.message.from_user.id) != str(ADMIN_ID):
+    if update.message is None or not _is_admin(update.message.from_user.id):
         return
 
     with sqlite3.connect("./db/users.db") as conn:

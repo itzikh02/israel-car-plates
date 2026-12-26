@@ -14,8 +14,13 @@ from PIL import Image, ImageOps
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 MAX_IMAGE_SIDE = 1024
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_PLATES_PER_IMAGE = 6
 JPEG_QUALITY = 85
 DEFAULT_TIMEOUT_SEC = 20.0
+
+# Tighten Pillow's decompression-bomb limit (~25 MP instead of default ~89 MP)
+Image.MAX_IMAGE_PIXELS = 25_000_000
 
 PROMPT = (
     "זהה וחלץ רק מספרי לוחיות רישוי ישראליות שנראות בבירור בתמונה.\n"
@@ -102,8 +107,8 @@ def format_plate(plate: str | int) -> str:
     return digits
 
 
-def normalize_plates(raw_plates) -> list[str]:
-    """Clean, validate (3-8 digits), and deduplicate plate candidates."""
+def normalize_plates(raw_plates, max_plates: int = MAX_PLATES_PER_IMAGE) -> list[str]:
+    """Clean, validate (3-8 digits), deduplicate, and cap plate candidates."""
     if not isinstance(raw_plates, list):
         return []
     seen = set()
@@ -115,6 +120,8 @@ def normalize_plates(raw_plates) -> list[str]:
         if 3 <= len(digits) <= 8 and digits not in seen:
             seen.add(digits)
             cleaned.append(digits)
+            if len(cleaned) >= max_plates:
+                break
     return cleaned
 
 
@@ -140,6 +147,8 @@ def prepare_image(
     quality: int = JPEG_QUALITY,
 ) -> bytes:
     """Fix EXIF orientation, convert to RGB, resize to max_side, and encode as JPEG in memory."""
+    if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
+        raise VisionError("Image is empty or exceeds maximum allowed size")
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
             img = ImageOps.exif_transpose(img)

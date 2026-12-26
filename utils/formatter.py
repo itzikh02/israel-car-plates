@@ -526,8 +526,8 @@ def build_recalls_message(data):
         msg += line("📞", "טלפון", clean(d.get("TELEPHONE")))
         site = clean(d.get("WEBSITE"))
         if site:
-            url = site.lower()
-            if not url.startswith("http"):
+            url = site.strip()
+            if not url.lower().startswith(("http://", "https://")):
                 url = "https://" + url
             msg += f"🌐 <a href=\"{html.escape(url, quote=True)}\">אתר היבואן</a>\n"
     msg += "\nיש לפנות ליבואן לתיקון ללא עלות."

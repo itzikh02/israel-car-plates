@@ -56,6 +56,14 @@ class VisionUsageManager:
 
         # Cache: Telegram file_unique_id -> list[str] of plates
         self.image_cache = TTLCache(ttl=cache_ttl, maxsize=cache_maxsize)
+        # Cooldown cache so rate-limited spammers don't flood LOGS_CHANNEL_ID
+        self._rl_notify_cache = TTLCache(ttl=60, maxsize=2000)
+        # Media group dedup cache so a 10-photo album only scans the first photo
+        self._media_group_cache = TTLCache(ttl=120, maxsize=2000)
+
+        # In-flight counters prevent concurrent requests from bypassing quotas
+        self._inflight_total: int = 0
+        self._inflight_by_user: dict[int, int] = {}
 
         # Track daily alert dates ("YYYY-MM-DD") so each alert fires at most once per day
         self._alerted_80_day: str | None = None
@@ -67,12 +75,14 @@ class VisionUsageManager:
         db_dir = os.path.dirname(self.db_path)
         if db_dir:
             os.makedirs(db_dir, exist_ok=True)
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
     def init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS vision_usage (
@@ -106,6 +116,48 @@ class VisionUsageManager:
     def cache_plates(self, file_unique_id: str | None, plates: list[str]) -> None:
         if file_unique_id:
             self.image_cache.set(file_unique_id, list(plates))
+
+    def should_notify_rate_limit(self, user_id: int) -> bool:
+        """Return True at most once per cooldown window per user to prevent log/reply flooding."""
+        uid = int(user_id)
+        if uid in self._rl_notify_cache:
+            return False
+        self._rl_notify_cache.set(uid, True)
+        return True
+
+    def is_duplicate_media_group(self, media_group_id: str | None) -> bool:
+        """Return True if this Telegram album (media_group_id) was already seen recently."""
+        if not media_group_id:
+            return False
+        if media_group_id in self._media_group_cache:
+            return True
+        self._media_group_cache.set(media_group_id, True)
+        return False
+
+    def reserve_quota(
+        self,
+        user_id: int,
+        is_admin: bool = False,
+        now: datetime.datetime | None = None,
+    ) -> QuotaDecision:
+        """Atomically check quota (including in-flight requests) and reserve a slot if allowed."""
+        decision = self.check_quota(user_id, is_admin=is_admin, now=now)
+        if decision.allowed:
+            uid = int(user_id)
+            self._inflight_total += 1
+            self._inflight_by_user[uid] = self._inflight_by_user.get(uid, 0) + 1
+        return decision
+
+    def release_quota(self, user_id: int) -> None:
+        """Release a previously reserved in-flight slot."""
+        uid = int(user_id)
+        if self._inflight_total > 0:
+            self._inflight_total -= 1
+        cur = self._inflight_by_user.get(uid, 0)
+        if cur <= 1:
+            self._inflight_by_user.pop(uid, None)
+        else:
+            self._inflight_by_user[uid] = cur - 1
 
     # ------------------------------------------------------------------
     # Logging & Quotas
@@ -148,7 +200,7 @@ class VisionUsageManager:
             daily_total = conn.execute(
                 f"SELECT COUNT(*) FROM vision_usage WHERE created_at >= ? AND status IN ({placeholders})",
                 (day_start, *BILLABLE_STATUSES),
-            ).fetchone()[0]
+            ).fetchone()[0] + self._inflight_total
 
             if daily_total >= self.max_daily_images:
                 return QuotaDecision(
@@ -159,10 +211,11 @@ class VisionUsageManager:
                 )
 
             if not is_admin:
+                inflight_user = self._inflight_by_user.get(int(user_id), 0)
                 user_min = conn.execute(
                     f"SELECT COUNT(*) FROM vision_usage WHERE user_id = ? AND created_at >= ? AND status IN ({placeholders})",
                     (int(user_id), minute_ago, *BILLABLE_STATUSES),
-                ).fetchone()[0]
+                ).fetchone()[0] + inflight_user
                 if user_min >= self.user_per_minute:
                     return QuotaDecision(
                         allowed=False,
@@ -174,7 +227,7 @@ class VisionUsageManager:
                 user_day = conn.execute(
                     f"SELECT COUNT(*) FROM vision_usage WHERE user_id = ? AND created_at >= ? AND status IN ({placeholders})",
                     (int(user_id), day_start, *BILLABLE_STATUSES),
-                ).fetchone()[0]
+                ).fetchone()[0] + inflight_user
                 if user_day >= self.user_per_day:
                     return QuotaDecision(
                         allowed=False,

@@ -58,6 +58,10 @@ class TestPlateHelpers(unittest.TestCase):
         ]
         self.assertEqual(vision.normalize_plates(raw), ["40430501", "1234567", "870"])
 
+        # Cap max plates per image
+        many = [str(1000000 + i) for i in range(15)]
+        self.assertEqual(len(vision.normalize_plates(many)), vision.MAX_PLATES_PER_IMAGE)
+
     def test_parse_plates_response(self):
         self.assertEqual(vision.parse_plates_response('{"plates": ["12-345-67", "40430501"]}'), ["1234567", "40430501"])
         self.assertEqual(vision.parse_plates_response('{"plates": []}'), [])
@@ -86,6 +90,8 @@ class TestPlateHelpers(unittest.TestCase):
 
         with self.assertRaises(vision.VisionError):
             vision.prepare_image(b"not an image")
+        with self.assertRaises(vision.VisionError):
+            vision.prepare_image(b"x" * (vision.MAX_IMAGE_BYTES + 1))
 
 
 class TestVisionExtraction(unittest.IsolatedAsyncioTestCase):
@@ -248,6 +254,31 @@ class TestVisionUsageManager(unittest.TestCase):
         self.mgr.cache_plates("uniq_1", ["40430501"])
         self.assertEqual(self.mgr.get_cached_plates("uniq_1"), ["40430501"])
 
+    def test_inflight_reservation_and_rate_limit_notify_cooldown(self):
+        t0 = datetime.datetime(2026, 12, 26, 12, 0, 0)
+        # user_per_minute = 2: reserving 2 in-flight slots blocks a 3rd concurrent request
+        self.assertTrue(self.mgr.reserve_quota(100, is_admin=False, now=t0).allowed)
+        self.assertTrue(self.mgr.reserve_quota(100, is_admin=False, now=t0).allowed)
+        dec3 = self.mgr.reserve_quota(100, is_admin=False, now=t0)
+        self.assertFalse(dec3.allowed)
+        self.assertEqual(dec3.reason, "user_minute")
+
+        # Releasing one slot frees capacity again
+        self.mgr.release_quota(100)
+        self.assertTrue(self.mgr.reserve_quota(100, is_admin=False, now=t0).allowed)
+        self.mgr.release_quota(100)
+        self.mgr.release_quota(100)
+
+        # Rate-limit notification cooldown fires once per window
+        self.assertTrue(self.mgr.should_notify_rate_limit(100))
+        self.assertFalse(self.mgr.should_notify_rate_limit(100))
+        self.assertTrue(self.mgr.should_notify_rate_limit(200))
+
+        # Media group dedup
+        self.assertFalse(self.mgr.is_duplicate_media_group("grp1"))
+        self.assertTrue(self.mgr.is_duplicate_media_group("grp1"))
+        self.assertFalse(self.mgr.is_duplicate_media_group(None))
+
     def test_stats_aggregation_and_html(self):
         now = datetime.datetime(2026, 12, 26, 18, 0, 0)
         # Today: 2 ok, 1 no_plate
@@ -295,10 +326,12 @@ class TestBotPhotoHandlers(unittest.IsolatedAsyncioTestCase):
 
         photo = MagicMock()
         photo.file_unique_id = file_unique_id
+        photo.file_size = 50_000
         photo.get_file = AsyncMock(return_value=tg_file)
 
         msg = MagicMock()
         msg.photo = [photo]
+        msg.media_group_id = None
         msg.from_user = SimpleNamespace(id=user_id, username=username, first_name="Test")
         msg.reply_text = AsyncMock(return_value=status_msg)
         msg.reply_chat_action = AsyncMock()
@@ -400,6 +433,34 @@ class TestBotPhotoHandlers(unittest.IsolatedAsyncioTestCase):
             await bot.stats(upd_adm, ctx)
             upd_adm.message.reply_text.assert_awaited_once()
             self.assertIn("סטטיסטיקת זיהוי תמונות", upd_adm.message.reply_text.await_args.args[0])
+
+    async def test_invalid_callback_plate_and_album_dedup(self):
+        ctx = MagicMock()
+        # Malformed / out-of-range callback plates are ignored without calling API
+        for bad_data in ("pick|-1", "pick|99999999999", "pick|12"):
+            q = MagicMock()
+            q.data = bad_data
+            q.answer = AsyncMock()
+            q.edit_message_text = AsyncMock()
+            upd = MagicMock()
+            upd.callback_query = q
+            with patch.object(bot, "_get_cached_or_fetch", new=AsyncMock()) as mock_fetch:
+                await bot.on_pick_plate(upd, ctx)
+            mock_fetch.assert_not_awaited()
+            q.edit_message_text.assert_not_awaited()
+
+        # Duplicate media_group_id in an album is ignored
+        upd1, _ = self._make_photo_update(file_unique_id="alb1")
+        upd2, _ = self._make_photo_update(file_unique_id="alb2")
+        upd1.message.media_group_id = "album_42"
+        upd2.message.media_group_id = "album_42"
+        vision_res = {"plates": [], "input_tokens": 500, "output_tokens": 5, "latency_ms": 200}
+        with patch.object(bot, "is_vision_enabled", return_value=True), \
+             patch.object(bot, "extract_plates_from_image", new=AsyncMock(return_value=vision_res)) as mock_ex, \
+             patch.object(bot, "add_log", new=AsyncMock()):
+            await bot.check_photo(upd1, ctx)
+            await bot.check_photo(upd2, ctx)
+        self.assertEqual(mock_ex.await_count, 1)
 
 
 if __name__ == "__main__":
