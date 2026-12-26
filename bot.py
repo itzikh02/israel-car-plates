@@ -129,8 +129,6 @@ def _detect_special_plate_text(raw_text: str) -> str | None:
             return "police"
         if letters in ("צ", "צ'"):
             return "military"
-        if letters.upper() in ("CD", "CC"):
-            return "diplomatic"
     return None
 
 
@@ -143,22 +141,18 @@ SPECIAL_PLATE_MESSAGES = {
         "🪖 <b>זוהתה לוחית של רכב צבאי (צה\"ל)</b>",
         "אין מידע ציבורי פתוח על רכבי צה\"ל במאגרי משרד התחבורה.",
     ),
-    "diplomatic": (
-        "🌐 <b>זוהתה לוחית של רכב דיפלומטי</b>",
-        "אין מידע ציבורי פתוח על רכבים דיפלומטיים במאגרי משרד התחבורה.",
-    ),
 }
 
 
 def _format_special_plates_html(special_plates: list[dict]) -> str:
-    """Build a concise HTML explanation for detected police/military/diplomatic plates."""
+    """Build a concise HTML explanation for detected police/military plates."""
     by_type: dict[str, str] = {}
     for item in special_plates:
         ptype = item.get("type")
         if ptype not in SPECIAL_PLATE_MESSAGES:
             continue
         text = (item.get("text") or "").strip()
-        # Prefer a candidate that includes the identifying letter (מ / צ / CD / CC)
+        # Prefer a candidate that includes the identifying letter (מ / צ)
         if ptype not in by_type:
             by_type[ptype] = text
         elif ptype == "police" and "מ" in text and "מ" not in by_type[ptype]:
@@ -169,13 +163,9 @@ def _format_special_plates_html(special_plates: list[dict]) -> str:
     blocks = []
     for ptype, text in by_type.items():
         title, desc = SPECIAL_PLATE_MESSAGES[ptype]
-        show_text = (
-            text
-            and (
-                (ptype == "police" and "מ" in text)
-                or (ptype == "military" and "צ" in text)
-                or (ptype == "diplomatic" and ("CD" in text.upper() or "CC" in text.upper()))
-            )
+        show_text = text and (
+            (ptype == "police" and "מ" in text)
+            or (ptype == "military" and "צ" in text)
         )
         suffix = f" (<code>{html.escape(text)}</code>)" if show_text else ""
         blocks.append(f"{title}{suffix}\n{desc}")
@@ -212,8 +202,9 @@ async def check_plate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     # Ignore updates without a message (e.g., channel posts, edited messages, callbacks)
     if update.message is None or update.message.text is None:
         return
-    # Accept common formats like "12-345-67" or "12 345 67"
-    plate = update.message.text.strip().replace("-", "").replace(" ", "")
+    # Accept common formats like "12-345-67", "12 345 67", or diplomatic "CD 12-345-22" / "CC 12-345-21"
+    raw_stripped = update.message.text.strip().replace("-", "").replace(" ", "")
+    plate = re.sub(r"^(?:CD|CC)|(?:CD|CC)$", "", raw_stripped, flags=re.IGNORECASE)
     user = update.message.from_user
 
     # check if plate is a police / military / diplomatic plate sent as text

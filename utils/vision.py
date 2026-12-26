@@ -23,18 +23,16 @@ DEFAULT_TIMEOUT_SEC = 20.0
 Image.MAX_IMAGE_PIXELS = 25_000_000
 
 PROMPT = (
-    "זהה וחלץ לוחיות רישוי ישראליות שנראות בבירור ובמלואן בתמונה.\n"
-    "הפרד בין שני סוגים:\n"
-    "1. plates — רק לוחיות רישוי אזרחיות ישראליות (רקע צהוב עם ספרות שחורות). "
-    "החזר ספרות בלבד (3 עד 8 ספרות), ללא מקפים, רווחים או אותיות.\n"
-    "2. special_plates — לוחיות לא אזרחיות שאין להן מידע ציבורי:\n"
-    "   - police: לוחית משטרה (רקע אדום, כיתוב לבן והאות מ').\n"
-    "   - military: לוחית צבא/צה\"ל (רקע שחור, כיתוב לבן והאות צ').\n"
-    "   - diplomatic: לוחית דיפלומטית (רקע לבן עם CD או CC).\n"
-    "כללים חשובים:\n"
-    "- לעולם אל תכניס מספר של לוחית משטרה, צבא או דיפלומטית לתוך plates — הכנס אותם אך ורק ל-special_plates.\n"
-    "- התעלם לחלוטין ממספרי טלפון על רכבים, שלטי חנויות, תמרורים או טקסט שאינו לוחית רישוי.\n"
-    "- אל תנחש ספרות מוסתרות, חתוכות או מטושטשות ואל תחזיר כפילויות.\n"
+    "Extract fully visible, clearly readable Israeli license plates from the image.\n"
+    "Separate into two lists:\n"
+    "1. plates: civilian yellow plates (black digits) and white diplomatic plates (CD/CC) — return digits only (3-8 digits), strip dashes, spaces, and letters like CD/CC.\n"
+    "2. special_plates: non-public plates only:\n"
+    "   - police: red background, white text with Hebrew letter מ.\n"
+    "   - military: black background, white text with Hebrew letter צ.\n"
+    "Rules:\n"
+    "- Never put police or military plate numbers into plates; put them only in special_plates.\n"
+    "- Ignore phone numbers on vehicles, shop signs, road signs, or any non-plate text.\n"
+    "- Do not guess blurred, cut-off, or occluded digits, and do not return duplicates.\n"
 )
 
 RESPONSE_SCHEMA = {
@@ -43,7 +41,7 @@ RESPONSE_SCHEMA = {
         "plates": {
             "type": "ARRAY",
             "items": {"type": "STRING"},
-            "description": "Civilian yellow Israeli license plate numbers visible completely and clearly, digits only (3-8 digits). Never include police, military, or diplomatic plates.",
+            "description": "Civilian yellow or diplomatic (CD/CC) Israeli license plate numbers visible completely and clearly, digits only (3-8 digits). Never include police or military plates.",
         },
         "special_plates": {
             "type": "ARRAY",
@@ -52,19 +50,19 @@ RESPONSE_SCHEMA = {
                 "properties": {
                     "type": {
                         "type": "STRING",
-                        "enum": ["police", "military", "diplomatic"],
+                        "enum": ["police", "military"],
                     },
                     "text": {"type": "STRING"},
                 },
                 "required": ["type"],
             },
-            "description": "Non-civilian Israeli plates detected (police red/מ, military black/צ, diplomatic white CD/CC).",
+            "description": "Police (red/מ) or military/IDF (black/צ) Israeli plates only.",
         },
     },
     "required": ["plates", "special_plates"],
 }
 
-SPECIAL_PLATE_TYPES = ("police", "military", "diplomatic")
+SPECIAL_PLATE_TYPES = ("police", "military")
 
 
 class VisionError(Exception):
