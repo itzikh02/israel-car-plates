@@ -14,19 +14,41 @@ jobs:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script_stop: true
           script: |
             set -e
             cd /opt/telegram-bots/israel-car-plates
             git fetch origin
             git checkout ${{ github.ref_name }}
             git pull origin ${{ github.ref_name }}
-            if [ -x ".botenv/bin/pip" ]; then
-              .botenv/bin/pip install -r requirements.txt
-            elif [ -x "venv/bin/pip" ]; then
-              venv/bin/pip install -r requirements.txt
-            elif [ -x ".venv/bin/pip" ]; then
-              .venv/bin/pip install -r requirements.txt
+
+            # Detect the exact Python used by systemd (fallback to local venv / python3)
+            SVC_PY=$(systemctl show -p ExecStart --value israel-car-plates-bot 2>/dev/null | sed -n 's/.*path=\([^ ;]*\).*/\1/p')
+            if [ -n "$SVC_PY" ] && [ -x "$SVC_PY" ]; then
+              PYTHON="$SVC_PY"
+            elif [ -x ".botenv/bin/python" ]; then
+              PYTHON=".botenv/bin/python"
+            elif [ -x "venv/bin/python" ]; then
+              PYTHON="venv/bin/python"
+            elif [ -x ".venv/bin/python" ]; then
+              PYTHON=".venv/bin/python"
             else
-              pip3 install -r requirements.txt
+              PYTHON="python3"
             fi
+
+            echo "Using Python: $PYTHON"
+            "$PYTHON" -m pip install -r requirements.txt
+
+            # Pre-flight import check — fail BEFORE restarting if any package or syntax is broken
+            "$PYTHON" -c "import bot"
+
             sudo systemctl restart israel-car-plates-bot
+
+            # Health check — verify the bot actually stayed up
+            sleep 3
+            if ! systemctl is-active --quiet israel-car-plates-bot; then
+              echo "❌ Service failed to start! Recent logs:"
+              sudo journalctl -u israel-car-plates-bot -n 30 --no-pager || true
+              exit 1
+            fi
+            echo "✅ Bot deployed and running."
