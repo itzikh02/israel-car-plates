@@ -1,7 +1,7 @@
 import os
 import sys
 from dotenv import load_dotenv
-from telegram import LinkPreviewOptions, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
 from telegram import error as telegram_error
 from telegram.ext import (
     Application,
@@ -20,6 +20,16 @@ import datetime
 from telegram.constants import ParseMode
 from utils.requestAPI import getData, close_session, result_cache, DataSourceError
 from utils.formatter import build_view
+from utils.vision import (
+    extract_plates_from_image,
+    format_plate,
+    is_vision_enabled,
+    VisionError,
+    VisionRateLimitError,
+    VisionTimeoutError,
+    VisionUnavailableError,
+)
+from utils.vision_usage import VisionUsageManager
 
 
 
@@ -42,6 +52,8 @@ cursor.execute(
 )
 conn.commit()
 conn.close()
+
+vision_usage = VisionUsageManager()
 
 
 # send logs to file and to logs channel
@@ -86,7 +98,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     await update.message.reply_chat_action('typing')
     await update.message.reply_text(
-        f"שלום {update.message.from_user.first_name}, שלח לי מספר רכב ואני אבדוק לך את הפרטים שלו."
+        f"שלום {update.message.from_user.first_name}, שלח לי מספר רכב או תמונה של רכב ואני אבדוק לך את הפרטים שלו 🚗📷"
     )
     await add_log(f"User {update.message.from_user.username} ({update.message.from_user.id}) started the bot.", "start", context)
 
@@ -189,6 +201,216 @@ async def on_view_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         # Double-click on the same button -> "message is not modified"; safe to ignore
         if "not modified" not in str(e).lower():
             raise
+
+
+# Inline keyboard handler — user picked one of multiple plates detected in a photo
+async def on_pick_plate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    try:
+        _, plate_str = query.data.split("|", 1)
+        plate = int(plate_str)
+    except (ValueError, AttributeError):
+        await query.answer()
+        return
+
+    await query.answer()
+    header = f"📷 זוהתה לוחית: <code>{format_plate(plate)}</code>\n\n"
+    try:
+        data = await _get_cached_or_fetch(plate)
+    except DataSourceError:
+        await query.edit_message_text(
+            f"{header}המאגר הממשלתי אינו זמין כרגע, נסה שוב בעוד מספר דקות.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if not data:
+        await query.edit_message_text(
+            f"📷 זוהתה לוחית: <code>{format_plate(plate)}</code>\n"
+            "אך לא נמצאו תוצאות במאגר הממשלתי — אם יש טעות בספרה, שלח את המספר כטקסט.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    text, keyboard = build_view(data, "main")
+    await query.edit_message_text(
+        f"{header}{text}",
+        parse_mode=ParseMode.HTML,
+        reply_markup=keyboard,
+        link_preview_options=NO_PREVIEW,
+    )
+    user = query.from_user
+    await add_log(f"User {user.username} ({user.id}) picked plate {plate} from photo:\n{_plain(text)}", "plates", context)
+
+
+async def _send_daily_alert_if_needed(context: ContextTypes.DEFAULT_TYPE) -> None:
+    alert, used, limit = vision_usage.check_daily_alert()
+    if alert == "warn_80":
+        await add_log(
+            f"⚠️ אזהרת מכסה יומית (80%): נוצלו {used}/{limit} תמונות היום ב-Gemini Vision.",
+            "vision",
+            context,
+        )
+    elif alert == "limit":
+        await add_log(
+            f"🛑 תקרת התמונות היומית הושגה (100%): {used}/{limit}. זיהוי תמונות הושהה עד מחר.",
+            "vision",
+            context,
+        )
+
+
+# Detect Israeli license plate(s) from a photo using Gemini Vision
+async def check_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message is None or not update.message.photo:
+        return
+
+    user = update.message.from_user
+    if not is_vision_enabled():
+        await update.message.reply_text(
+            "זיהוי לוחיות מתמונה אינו מופעל כרגע. ניתן לשלוח את מספר הרכב כטקסט 🚗"
+        )
+        await add_log(f"User {user.username} ({user.id}) sent a photo, but GEMINI_API_KEY is not configured.", "vision", context)
+        return
+
+    photo = update.message.photo[-1]
+    is_admin = str(user.id) == str(ADMIN_ID)
+    cached_plates = vision_usage.get_cached_plates(photo.file_unique_id)
+
+    if cached_plates is not None:
+        plates = cached_plates
+        status_msg = await update.message.reply_text("🔍 בודק נתוני רכב...")
+        from_cache = True
+    else:
+        decision = vision_usage.check_quota(user.id, is_admin=is_admin)
+        if not decision.allowed:
+            vision_usage.record(user.id, status="rate_limited")
+            if decision.reason == "global_daily":
+                await update.message.reply_text(
+                    "זיהוי תמונות מושהה זמנית עד מחר עקב עומס. בינתיים ניתן להמשיך לשלוח מספר רכב כטקסט 🚗"
+                )
+                await _send_daily_alert_if_needed(context)
+            elif decision.reason == "user_minute":
+                await update.message.reply_text(
+                    "שלחת יותר מדי תמונות בדקה האחרונה. המתן רגע ונסה שוב, או שלח את מספר הרכב כטקסט."
+                )
+            else:
+                await update.message.reply_text(
+                    "הגעת למגבלת התמונות היומית. ניתן להמשיך לבדוק רכבים על ידי שליחת מספר הרכב כטקסט 🚗"
+                )
+            await add_log(
+                f"User {user.username} ({user.id}) hit vision rate limit ({decision.reason}).",
+                "vision",
+                context,
+            )
+            return
+
+        status_msg = await update.message.reply_text("🔍 מזהה לוחית מהתמונה...")
+        await update.message.reply_chat_action("typing")
+        from_cache = False
+
+        try:
+            tg_file = await photo.get_file()
+            image_bytes = bytes(await tg_file.download_as_bytearray())
+            result = await extract_plates_from_image(image_bytes)
+        except (VisionRateLimitError, VisionUnavailableError) as e:
+            vision_usage.record(user.id, status="error")
+            await status_msg.edit_text(
+                "שירות זיהוי התמונות חווה עומס זמני כרגע ⏳\nנסה שוב מאוחר יותר, או שלח את מספר הרכב כטקסט."
+            )
+            await add_log(f"Vision overloaded for user {user.username} ({user.id}): {e}", "vision", context)
+            await _send_daily_alert_if_needed(context)
+            return
+        except (VisionTimeoutError, VisionError) as e:
+            vision_usage.record(user.id, status="error")
+            await status_msg.edit_text("לא הצלחתי לעבד את התמונה כרגע. נסה שוב או שלח את מספר הרכב כטקסט.")
+            await add_log(f"Vision error for user {user.username} ({user.id}): {e}", "vision", context)
+            await _send_daily_alert_if_needed(context)
+            return
+
+        plates = result["plates"]
+        vision_usage.cache_plates(photo.file_unique_id, plates)
+        vision_usage.record(
+            user.id,
+            status="ok" if plates else "no_plate",
+            input_tokens=result["input_tokens"],
+            output_tokens=result["output_tokens"],
+            latency_ms=result["latency_ms"],
+            plates_found=len(plates),
+        )
+        await _send_daily_alert_if_needed(context)
+
+    if not plates:
+        await status_msg.edit_text(
+            "לא זוהתה לוחית רישוי קריאה בתמונה 😕\nנסה לצלם קרוב וברור יותר, או שלח את מספר הרכב כטקסט."
+        )
+        await add_log(f"User {user.username} ({user.id}) sent photo — no plate detected (cached={from_cache}).", "vision", context)
+        return
+
+    if len(plates) > 1:
+        buttons = [
+            InlineKeyboardButton(f"🚗 {format_plate(p)}", callback_data=f"pick|{p}")
+            for p in plates
+        ]
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        await status_msg.edit_text(
+            "📷 זוהו מספר לוחיות בתמונה, איזה רכב לבדוק?",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        await add_log(
+            f"User {user.username} ({user.id}) sent photo — multiple plates detected: {', '.join(plates)} (cached={from_cache}).",
+            "vision",
+            context,
+        )
+        return
+
+    # Single plate detected
+    plate = int(plates[0])
+    header = f"📷 זוהתה לוחית: <code>{format_plate(plate)}</code>\n\n"
+    try:
+        data = await _get_cached_or_fetch(plate)
+    except DataSourceError:
+        await status_msg.edit_text(
+            f"{header}המאגר הממשלתי אינו זמין כרגע, נסה שוב בעוד מספר דקות.",
+            parse_mode=ParseMode.HTML,
+        )
+        await add_log(f"User {user.username} ({user.id}) photo plate {plate} — data.gov.il unreachable.", "errors", context)
+        return
+
+    if data is None:
+        await status_msg.edit_text(
+            f"📷 זוהתה לוחית: <code>{format_plate(plate)}</code>\n"
+            "אך לא נמצאה במאגר הממשלתי — אם יש טעות בספרה, שלח את המספר כטקסט.",
+            parse_mode=ParseMode.HTML,
+        )
+        await add_log(
+            f"User {user.username} ({user.id}) sent photo — detected {plate} but not found in registry (cached={from_cache}).",
+            "lost",
+            context,
+        )
+        return
+
+    text, keyboard = build_view(data, "main")
+    await status_msg.edit_text(
+        f"{header}{text}",
+        parse_mode=ParseMode.HTML,
+        reply_markup=keyboard,
+        link_preview_options=NO_PREVIEW,
+    )
+    await add_log(
+        f"User {user.username} ({user.id}) checked plate {plate} via photo (cached={from_cache}):\n{_plain(text)}",
+        "plates",
+        context,
+    )
+
+
+# /stats admin command - Gemini Vision usage and cost summary
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if str(update.message.from_user.id) != str(ADMIN_ID):
+        return
+    await update.message.reply_text(
+        vision_usage.format_stats_html(),
+        parse_mode=ParseMode.HTML,
+    )
 
 
 # /broadcast admin command - send a broadcast message to all users
@@ -337,13 +559,16 @@ def main():
     )
 
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("stats", stats))
     application.add_handler(CommandHandler("broadcast", broadcast))
     application.add_handler(CommandHandler("beta", beta))
     application.add_handler(CommandHandler("cleanup", cleanup))
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, check_plate)
     )
+    application.add_handler(MessageHandler(filters.PHOTO, check_photo))
     application.add_handler(CallbackQueryHandler(on_view_button, pattern=r"^v\|"))
+    application.add_handler(CallbackQueryHandler(on_pick_plate, pattern=r"^pick\|"))
 
     # Register the global error handler
     application.add_error_handler(error_handler)
