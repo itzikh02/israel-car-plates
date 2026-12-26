@@ -13,7 +13,6 @@ import html
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 BOT_SIGNATURE = "\nהופק על ידי @israelcarplatesbot"
-STOLEN_CAR_URL = "https://www.gov.il/apps/police/stolencar"
 MAX_MESSAGE_LEN = 4000  # Telegram hard limit is 4096
 
 UNKNOWN = "לא ידוע"
@@ -574,6 +573,4 @@ def build_keyboard(data, current="main"):
         buttons.append(InlineKeyboardButton("↩️ חזרה לסיכום", callback_data=f"v|{plate}|main"))
 
     rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-    if current == "main" and data.get("vehicle_type") != "tzama":
-        rows.append([InlineKeyboardButton("🚨 בדיקת רכב גנוב (משטרה)", url=STOLEN_CAR_URL)])
     return InlineKeyboardMarkup(rows) if rows else None
