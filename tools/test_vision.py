@@ -63,9 +63,16 @@ class TestPlateHelpers(unittest.TestCase):
         self.assertEqual(len(vision.normalize_plates(many)), vision.MAX_PLATES_PER_IMAGE)
 
     def test_parse_plates_response(self):
-        self.assertEqual(vision.parse_plates_response('{"plates": ["12-345-67", "40430501"]}'), ["1234567", "40430501"])
+        self.assertEqual(vision.parse_plates_response('{"plates": ["12-345-67", "40430501"], "special_plates": []}'), ["1234567", "40430501"])
         self.assertEqual(vision.parse_plates_response('{"plates": []}'), [])
         self.assertEqual(vision.parse_plates_response('```json\n{"plates": ["1234567"]}\n```'), ["1234567"])
+        plates, special = vision.parse_vision_response(
+            '{"plates": [], "special_plates": [{"type": "police", "text": "13-013-מ"}, {"type": "military", "text": "123456-צ"}]}'
+        )
+        self.assertEqual(plates, [])
+        self.assertEqual(len(special), 2)
+        self.assertEqual(special[0]["type"], "police")
+        self.assertEqual(special[1]["type"], "military")
         with self.assertRaises(vision.VisionParseError):
             vision.parse_plates_response("")
         with self.assertRaises(vision.VisionParseError):
@@ -461,6 +468,38 @@ class TestBotPhotoHandlers(unittest.IsolatedAsyncioTestCase):
             await bot.check_photo(upd1, ctx)
             await bot.check_photo(upd2, ctx)
         self.assertEqual(mock_ex.await_count, 1)
+
+    async def test_special_plates_photo_and_text(self):
+        ctx = MagicMock()
+        # Police photo -> explains no public data, does NOT query data.gov.il
+        upd_pol, status_pol = self._make_photo_update(file_unique_id="pol_1")
+        vision_pol = {
+            "plates": [],
+            "special_plates": [{"type": "police", "text": "13-013-מ"}],
+            "input_tokens": 1000,
+            "output_tokens": 30,
+            "latency_ms": 500,
+        }
+        with patch.object(bot, "is_vision_enabled", return_value=True), \
+             patch.object(bot, "extract_plates_from_image", new=AsyncMock(return_value=vision_pol)), \
+             patch.object(bot, "_get_cached_or_fetch", new=AsyncMock()) as mock_gov, \
+             patch.object(bot, "add_log", new=AsyncMock()):
+            await bot.check_photo(upd_pol, ctx)
+        mock_gov.assert_not_awaited()
+        txt = status_pol.edit_text.await_args.args[0]
+        self.assertIn("משטרה", txt)
+        self.assertIn("13-013-מ", txt)
+
+        # Military plate sent as text -> friendly explanation
+        upd_mil = MagicMock()
+        upd_mil.message.text = "123456-צ"
+        upd_mil.message.from_user = SimpleNamespace(id=123, username="tester")
+        upd_mil.message.reply_text = AsyncMock()
+        with patch.object(bot, "getData", new=AsyncMock()) as mock_gov2, \
+             patch.object(bot, "add_log", new=AsyncMock()):
+            await bot.check_plate(upd_mil, ctx)
+        mock_gov2.assert_not_awaited()
+        self.assertIn("צבאי", upd_mil.message.reply_text.await_args.args[0])
 
 
 if __name__ == "__main__":

@@ -117,6 +117,71 @@ def _is_valid_plate(plate_str: str) -> bool:
     return isinstance(plate_str, str) and plate_str.isdigit() and 3 <= len(plate_str) <= 8
 
 
+def _detect_special_plate_text(raw_text: str) -> str | None:
+    """Detect if text input is a police (מ) or military (צ) Israeli plate."""
+    cleaned = raw_text.strip().replace("-", "").replace(" ", "")
+    if not cleaned:
+        return None
+    digits = re.sub(r"\D", "", cleaned)
+    letters = re.sub(r"[\d]", "", cleaned)
+    if 3 <= len(digits) <= 8:
+        if letters in ("מ", "מ'"):
+            return "police"
+        if letters in ("צ", "צ'"):
+            return "military"
+        if letters.upper() in ("CD", "CC"):
+            return "diplomatic"
+    return None
+
+
+SPECIAL_PLATE_MESSAGES = {
+    "police": (
+        "🚓 <b>זוהתה לוחית של רכב משטרה</b>",
+        "אין מידע ציבורי פתוח על רכבי משטרה במאגרי משרד התחבורה.",
+    ),
+    "military": (
+        "🪖 <b>זוהתה לוחית של רכב צבאי (צה\"ל)</b>",
+        "אין מידע ציבורי פתוח על רכבי צה\"ל במאגרי משרד התחבורה.",
+    ),
+    "diplomatic": (
+        "🌐 <b>זוהתה לוחית של רכב דיפלומטי</b>",
+        "אין מידע ציבורי פתוח על רכבים דיפלומטיים במאגרי משרד התחבורה.",
+    ),
+}
+
+
+def _format_special_plates_html(special_plates: list[dict]) -> str:
+    """Build a concise HTML explanation for detected police/military/diplomatic plates."""
+    by_type: dict[str, str] = {}
+    for item in special_plates:
+        ptype = item.get("type")
+        if ptype not in SPECIAL_PLATE_MESSAGES:
+            continue
+        text = (item.get("text") or "").strip()
+        # Prefer a candidate that includes the identifying letter (מ / צ / CD / CC)
+        if ptype not in by_type:
+            by_type[ptype] = text
+        elif ptype == "police" and "מ" in text and "מ" not in by_type[ptype]:
+            by_type[ptype] = text
+        elif ptype == "military" and "צ" in text and "צ" not in by_type[ptype]:
+            by_type[ptype] = text
+
+    blocks = []
+    for ptype, text in by_type.items():
+        title, desc = SPECIAL_PLATE_MESSAGES[ptype]
+        show_text = (
+            text
+            and (
+                (ptype == "police" and "מ" in text)
+                or (ptype == "military" and "צ" in text)
+                or (ptype == "diplomatic" and ("CD" in text.upper() or "CC" in text.upper()))
+            )
+        )
+        suffix = f" (<code>{html.escape(text)}</code>)" if show_text else ""
+        blocks.append(f"{title}{suffix}\n{desc}")
+    return "\n\n".join(blocks)
+
+
 async def _send_markdown(bot, chat_id, message):
     """Send admin-authored Markdown; if the Markdown is malformed, fall back to plain text."""
     try:
@@ -150,6 +215,14 @@ async def check_plate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     # Accept common formats like "12-345-67" or "12 345 67"
     plate = update.message.text.strip().replace("-", "").replace(" ", "")
     user = update.message.from_user
+
+    # check if plate is a police / military / diplomatic plate sent as text
+    special_kind = _detect_special_plate_text(update.message.text)
+    if special_kind:
+        msg = _format_special_plates_html([{"type": special_kind, "text": update.message.text.strip()}])
+        await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+        await add_log(f"User {user.username} ({user.id}) checked special plate text ({special_kind}): {update.message.text.strip()}", "plates", context)
+        return
 
     # check if plate is valid (between 3 and 8 digits)
     if not _is_valid_plate(plate):
@@ -299,10 +372,11 @@ async def check_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     is_admin = _is_admin(user.id)
-    cached_plates = vision_usage.get_cached_plates(photo.file_unique_id)
+    cached = vision_usage.get_cached_result(photo.file_unique_id)
 
-    if cached_plates is not None:
-        plates = cached_plates
+    if cached is not None:
+        plates = cached["plates"]
+        special_plates = cached["special_plates"]
         status_msg = await update.message.reply_text("🔍 בודק נתוני רכב...")
         from_cache = True
     else:
@@ -357,18 +431,30 @@ async def check_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             vision_usage.release_quota(user.id)
 
         plates = result["plates"]
-        vision_usage.cache_plates(photo.file_unique_id, plates)
+        special_plates = result.get("special_plates") or []
+        vision_usage.cache_result(photo.file_unique_id, plates, special_plates)
+        detected_count = len(plates) + len(special_plates)
         vision_usage.record(
             user.id,
-            status="ok" if plates else "no_plate",
+            status="ok" if detected_count > 0 else "no_plate",
             input_tokens=result["input_tokens"],
             output_tokens=result["output_tokens"],
             latency_ms=result["latency_ms"],
-            plates_found=len(plates),
+            plates_found=detected_count,
         )
         await _send_daily_alert_if_needed(context)
 
     if not plates:
+        if special_plates:
+            special_msg = _format_special_plates_html(special_plates)
+            await status_msg.edit_text(special_msg, parse_mode=ParseMode.HTML)
+            types_str = ", ".join(sorted({sp["type"] for sp in special_plates}))
+            await add_log(
+                f"User {user.username} ({user.id}) sent photo — special plate ({types_str}) detected (cached={from_cache}).",
+                "vision",
+                context,
+            )
+            return
         await status_msg.edit_text(
             "לא זוהתה לוחית רישוי קריאה בתמונה 😕\nנסה לצלם קרוב וברור יותר, או שלח את מספר הרכב כטקסט."
         )

@@ -108,14 +108,29 @@ class VisionUsageManager:
     # ------------------------------------------------------------------
     # Image cache (by Telegram file_unique_id)
     # ------------------------------------------------------------------
-    def get_cached_plates(self, file_unique_id: str | None):
+    def get_cached_result(self, file_unique_id: str | None) -> dict | None:
         if not file_unique_id:
             return None
-        return self.image_cache.get(file_unique_id)
+        val = self.image_cache.get(file_unique_id)
+        if val is None:
+            return None
+        if isinstance(val, list):
+            return {"plates": val, "special_plates": []}
+        return val
+
+    def cache_result(self, file_unique_id: str | None, plates: list[str], special_plates: list[dict] | None = None) -> None:
+        if file_unique_id:
+            self.image_cache.set(
+                file_unique_id,
+                {"plates": list(plates), "special_plates": list(special_plates or [])},
+            )
+
+    def get_cached_plates(self, file_unique_id: str | None):
+        res = self.get_cached_result(file_unique_id)
+        return res["plates"] if res is not None else None
 
     def cache_plates(self, file_unique_id: str | None, plates: list[str]) -> None:
-        if file_unique_id:
-            self.image_cache.set(file_unique_id, list(plates))
+        self.cache_result(file_unique_id, plates, [])
 
     def should_notify_rate_limit(self, user_id: int) -> bool:
         """Return True at most once per cooldown window per user to prevent log/reply flooding."""

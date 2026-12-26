@@ -23,12 +23,18 @@ DEFAULT_TIMEOUT_SEC = 20.0
 Image.MAX_IMAGE_PIXELS = 25_000_000
 
 PROMPT = (
-    "זהה וחלץ רק מספרי לוחיות רישוי ישראליות שנראות בבירור בתמונה.\n"
-    "כללים:\n"
-    "1. החזר ספרות בלבד (3 עד 8 ספרות לכל לוחית), ללא מקפים, רווחים או אותיות.\n"
-    "2. התעלם לחלוטין ממספרי טלפון על רכבים, שלטי חנויות, תמרורים, מספרי בתים או כל טקסט שאינו לוחית רישוי.\n"
-    "3. אל תנחש ספרות מטושטשות או מוסתרות ואל תחזיר כפילויות.\n"
-    "4. אם אין לוחית רישוי ישראלית קריאה בתמונה, החזר רשימה ריקה.\n"
+    "זהה וחלץ לוחיות רישוי ישראליות שנראות בבירור ובמלואן בתמונה.\n"
+    "הפרד בין שני סוגים:\n"
+    "1. plates — רק לוחיות רישוי אזרחיות ישראליות (רקע צהוב עם ספרות שחורות). "
+    "החזר ספרות בלבד (3 עד 8 ספרות), ללא מקפים, רווחים או אותיות.\n"
+    "2. special_plates — לוחיות לא אזרחיות שאין להן מידע ציבורי:\n"
+    "   - police: לוחית משטרה (רקע אדום, כיתוב לבן והאות מ').\n"
+    "   - military: לוחית צבא/צה\"ל (רקע שחור, כיתוב לבן והאות צ').\n"
+    "   - diplomatic: לוחית דיפלומטית (רקע לבן עם CD או CC).\n"
+    "כללים חשובים:\n"
+    "- לעולם אל תכניס מספר של לוחית משטרה, צבא או דיפלומטית לתוך plates — הכנס אותם אך ורק ל-special_plates.\n"
+    "- התעלם לחלוטין ממספרי טלפון על רכבים, שלטי חנויות, תמרורים או טקסט שאינו לוחית רישוי.\n"
+    "- אל תנחש ספרות מוסתרות, חתוכות או מטושטשות ואל תחזיר כפילויות.\n"
 )
 
 RESPONSE_SCHEMA = {
@@ -37,11 +43,28 @@ RESPONSE_SCHEMA = {
         "plates": {
             "type": "ARRAY",
             "items": {"type": "STRING"},
-            "description": "Israeli license plate numbers visible in the image, digits only (3-8 digits).",
-        }
+            "description": "Civilian yellow Israeli license plate numbers visible completely and clearly, digits only (3-8 digits). Never include police, military, or diplomatic plates.",
+        },
+        "special_plates": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "type": {
+                        "type": "STRING",
+                        "enum": ["police", "military", "diplomatic"],
+                    },
+                    "text": {"type": "STRING"},
+                },
+                "required": ["type"],
+            },
+            "description": "Non-civilian Israeli plates detected (police red/מ, military black/צ, diplomatic white CD/CC).",
+        },
     },
-    "required": ["plates"],
+    "required": ["plates", "special_plates"],
 }
+
+SPECIAL_PLATE_TYPES = ("police", "military", "diplomatic")
 
 
 class VisionError(Exception):
@@ -125,8 +148,30 @@ def normalize_plates(raw_plates, max_plates: int = MAX_PLATES_PER_IMAGE) -> list
     return cleaned
 
 
-def parse_plates_response(text: str | None) -> list[str]:
-    """Parse structured JSON response from Gemini and return normalized plates."""
+def normalize_special_plates(raw_special, max_plates: int = MAX_PLATES_PER_IMAGE) -> list[dict]:
+    """Validate and deduplicate non-civilian plates (police, military, diplomatic)."""
+    if not isinstance(raw_special, list):
+        return []
+    seen = set()
+    cleaned = []
+    for item in raw_special:
+        if not isinstance(item, dict):
+            continue
+        ptype = str(item.get("type") or "").strip().lower()
+        if ptype not in SPECIAL_PLATE_TYPES:
+            continue
+        text = str(item.get("text") or "").strip()[:24]
+        key = (ptype, text)
+        if key not in seen:
+            seen.add(key)
+            cleaned.append({"type": ptype, "text": text})
+            if len(cleaned) >= max_plates:
+                break
+    return cleaned
+
+
+def parse_vision_response(text: str | None) -> tuple[list[str], list[dict]]:
+    """Parse structured JSON response from Gemini and return (civilian_plates, special_plates)."""
     if not text or not text.strip():
         raise VisionParseError("Empty response from Gemini")
     raw = text.strip()
@@ -138,7 +183,15 @@ def parse_plates_response(text: str | None) -> list[str]:
         raise VisionParseError(f"Invalid JSON from Gemini: {e}") from e
     if not isinstance(payload, dict) or not isinstance(payload.get("plates"), list):
         raise VisionParseError(f"Unexpected JSON structure: {payload!r}")
-    return normalize_plates(payload["plates"])
+    plates = normalize_plates(payload["plates"])
+    special = normalize_special_plates(payload.get("special_plates") or [])
+    return plates, special
+
+
+def parse_plates_response(text: str | None) -> list[str]:
+    """Parse structured JSON response from Gemini and return normalized civilian plates."""
+    plates, _ = parse_vision_response(text)
+    return plates
 
 
 def prepare_image(
@@ -186,7 +239,7 @@ async def extract_plates_from_image(
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=RESPONSE_SCHEMA,
-        max_output_tokens=80,
+        max_output_tokens=140,
         temperature=0.0,
     )
     contents = [
@@ -228,9 +281,10 @@ async def extract_plates_from_image(
     input_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
     output_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
 
-    plates = parse_plates_response(getattr(response, "text", None))
+    plates, special_plates = parse_vision_response(getattr(response, "text", None))
     return {
         "plates": plates,
+        "special_plates": special_plates,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "latency_ms": latency_ms,
