@@ -1,10 +1,11 @@
 import os
 import sys
 from dotenv import load_dotenv
-from telegram import Update
+from telegram import LinkPreviewOptions, Update
 from telegram import error as telegram_error
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     MessageHandler,
     filters,
@@ -12,9 +13,13 @@ from telegram.ext import (
 )
 
 import asyncio
+import html
+import re
 import sqlite3
 import datetime
-from utils.requestAPI import getData
+from telegram.constants import ParseMode
+from utils.requestAPI import getData, close_session, result_cache, DataSourceError
+from utils.formatter import build_view
 
 
 
@@ -50,16 +55,16 @@ async def add_log(log, log_file, context: ContextTypes.DEFAULT_TYPE):
     # Send the log to the logs channel — handle rate limits and other errors gracefully
     try:
         await context.bot.send_message(
-            chat_id=LOGS_CHANNEL_ID, text=log,
-            parse_mode="Markdown", disable_notification=True
+            chat_id=LOGS_CHANNEL_ID, text=log[:4000],
+            disable_notification=True
         )
     except telegram_error.RetryAfter as e:
         # Flood control hit — wait and retry once, then give up
         await asyncio.sleep(e.retry_after + 1)
         try:
             await context.bot.send_message(
-                chat_id=LOGS_CHANNEL_ID, text=log,
-                parse_mode="Markdown", disable_notification=True
+                chat_id=LOGS_CHANNEL_ID, text=log[:4000],
+                disable_notification=True
             )
         except Exception:
             pass  # Give up silently; message is already written to file
@@ -86,218 +91,44 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await add_log(f"User {update.message.from_user.username} ({update.message.from_user.id}) started the bot.", "start", context)
 
 
-# Convert json to nice telegram message
-def json_to_message(data):
-    if not isinstance(data, dict):
-        return "לא נמצאו נתונים תקינים."
-
-    basic = data.get('basic') or {}
-    model = data.get('model') or {}
-    is_dead = data.get('is_dead', False)
-
-    def clean(val):
-        if val is None:
-            return None
-        val_str = str(val).strip()
-        # Treat empty string or zero as 'unknown'
-        if val_str == "" or val_str in ("0", "0.0"):
-            return None
-        return val_str
-
-    # עיבוד דגם משולב
-    kinuy = clean(basic.get('kinuy_mishari'))
-    degem = clean(basic.get('degem_nm'))
-    if kinuy and degem and kinuy != degem:
-        model_display = f"{kinuy} / {degem}"
-    else:
-        model_display = kinuy or degem or "לא ידוע"
-
-    # טיפול בשדה סוג יבוא - יוצג רק אם קיים
-    sug_yevu = clean(basic.get('sug_yevu'))
-    yevu_line = f"🚢 *סוג יבוא:* {sug_yevu}\n" if sug_yevu else ""
-
-    # רכב מבוטל - הצגת אזהרה ותאריך ביטול
-    bitul_dt = clean(basic.get('bitul_dt'))
-    if bitul_dt:
-        # trim time part if present (e.g. "2020-07-13 00:00:00" -> "2020-07-13")
-        bitul_dt = bitul_dt.split(" ")[0]
-    dead_banner = f"🚫 *ירד מהכביש \ עבר ביטול סופי* 🚫\n *החל מהתאריך:* `{bitul_dt or 'לא ידוע'}`\n\n" if is_dead else ""
-
-    carId = str(basic.get('mispar_rechev', ''))
-    history = f"{data.get('kilometers')} ק\"מ" if data.get('kilometers') is not None else "לא ידוע"
-    disabled = "כן" if data.get('is_disabled') == 1 else "לא"
-    disabled_rec = data.get('disabled') or {}
-    if disabled_rec:
-        # SUG TAV: 1 = תג רגיל, 2 = תג כיסא גלגלים (לא מתועד רשמית במאגר)
-        sug_tav_map = {1: "רגיל", 2: "כיסא גלגלים"}
-        sug_tav = disabled_rec.get('SUG TAV')
-        try:
-            sug_tav = int(sug_tav) if sug_tav is not None else None
-        except (ValueError, TypeError):
-            pass
-        sug_tav_label = sug_tav_map.get(sug_tav, str(sug_tav) if sug_tav is not None else None)
-        # TAARICH HAFAKAT TAG: YYYYMMDD -> DD/MM/YYYY
-        tag_date = str(disabled_rec.get('TAARICH HAFAKAT TAG') or '').split('.')[0]
-        if len(tag_date) == 8 and tag_date.isdigit():
-            tag_date = f"{tag_date[6:8]}/{tag_date[4:6]}/{tag_date[0:4]}"
-        extras = []
-        if sug_tav_label:
-            extras.append(f"סוג: {sug_tav_label}")
-        if tag_date:
-            extras.append(f"הופק: `{tag_date}`")
-        if extras:
-            disabled = f"כן ({', '.join(extras)})"
-    reRegistration = "⚠️ *רכב רשום מחדש* ⚠️\n" if carId.startswith("9") and carId.endswith("01") else ''
-
-    engine_capacity = model.get('nefah_manoa') or basic.get('nefach_manoa')
-    horse_power = model.get('koah_sus') or "לא ידוע"
-
-    # זיהוי סוג הרכב לפי vehicle_type שהוחזר מה-API
-    vehicle_type = data.get('vehicle_type', 'private')
-    is_motorcycle = vehicle_type == 'motorcycle'
-    is_heavy = vehicle_type == 'heavy'
-    public_data = data.get('public') or {}
-    is_public = bool(public_data)
-
-    # אמוג'י כותרת
-    if is_motorcycle:
-        vehicle_emoji = "🏍"
-        vehicle_label = "תוצאות בדיקה לאופנוע:"
-    elif vehicle_type == 'public':
-        vehicle_emoji = "🚌"
-        vehicle_label = "תוצאות בדיקה לרכב ציבורי:"
-    elif is_heavy:
-        vehicle_emoji = "🚛"
-        vehicle_label = "תוצאות בדיקה לרכב כבד / חסר קוד:"
-    else:
-        vehicle_emoji = "🚗"
-        vehicle_label = "תוצאות בדיקה לרכב:"
-
-    # --- אופנוע / דו גלגלי ---
-    if is_motorcycle:
-        hespek_kw = basic.get('hespek')
-        if hespek_kw is not None:
-            try:
-                hp_val = round(float(hespek_kw) * 1.34102)
-                moto_hp = f"{hp_val} כ\"ס ({int(hespek_kw)} kW)"
-            except (ValueError, TypeError):
-                moto_hp = "לא ידוע"
-        else:
-            moto_hp = "לא ידוע"
-        message = (
-            f"{dead_banner}"
-            f"{vehicle_emoji} *{vehicle_label}* {carId}\n"
-            f"🏭 *יצרן:* {clean(basic.get('tozeret_nm')) or 'לא ידוע'}\n"
-            f"🏍 *דגם:* {model_display}\n"
-            f"{yevu_line}"
-            f"🔩 *נפח מנוע:* {clean(engine_capacity) or 'לא ידוע'} סמ\"ק\n"
-            f"🐎 *כוח סוס:* {moto_hp}\n"
-            f"📅 *שנת ייצור:* `{clean(basic.get('shnat_yitzur')) or 'לא ידוע'}`\n"
-            f"⛽ *סוג דלק:* {clean(basic.get('sug_delek_nm')) or 'לא ידוע'}\n"
-            f"👤 *בעלות:* {clean(basic.get('baalut')) or 'לא ידוע'}\n"
-            f"{reRegistration}"
-            f"\nהופק על ידי @israelcarplatesbot"
-        )
-        return message
-
-    # --- בנה מקטע נתוני רכב ציבורי (מצורף לכל רכב שנמצא גם ב-public, למשל מוניות) ---
-    public_section = ""
-    if is_public:
-        tokef_pub = clean(public_data.get('tokef_dt'))
-        bitul_pub = clean(public_data.get('bitul_nm'))
-        mispar_mekomot_pub = clean(public_data.get('mispar_mekomot'))
-        pub_sug = clean(public_data.get('sug_rechev_nm'))
-        public_section = (
-            f"\n🚌 *נתוני רכב ציבורי:*\n"
-            + (f"📋 *סוג:* {pub_sug}\n" if pub_sug else "")
-            + (f"💺 *מספר מקומות:* {mispar_mekomot_pub}\n" if mispar_mekomot_pub else "")
-            + (f"📝 *תוקף רישיון:* `{tokef_pub}`\n" if tokef_pub else "")
-            + (f"🔴 *סטטוס ביטול:* {bitul_pub}\n" if bitul_pub else "")
-        )
-
-    # --- רכב כבד / חסר קוד ---
-    if is_heavy:
-        mishkal_kolel = clean(basic.get('mishkal_kolel'))
-        mishkal_kolel_line = f"⚖️ *משקל כולל:* {mishkal_kolel} ק\"ג\n" if mishkal_kolel else ""
-        
-        mishkal_mitan = clean(basic.get('mishkal_mitan_harama'))
-        mishkal_mitan_line = f"📦 *כושר העמסה:* {mishkal_mitan} ק\"ג\n" if mishkal_mitan else ""
-        
-        grira = clean(basic.get('grira_nm'))
-        grira_line = f"🔗 *גרירה:* {grira}\n" if grira else ""
-        
-        tkina = clean(basic.get('tkina_EU'))
-        tkina_line = f"🇪🇺 *תקינה:* {tkina}\n" if tkina else ""
-
-        mispar_mekomot = clean(basic.get('mispar_mekomot'))
-        mispar_mekomot_line = f"💺 *מספר מקומות:* {mispar_mekomot}\n" if mispar_mekomot else ""
-
-        message = (
-            f"{dead_banner}"
-            f"{vehicle_emoji} *{vehicle_label}* {carId}\n"
-            f"🏭 *יצרן:* {clean(basic.get('tozeret_nm')) or 'לא ידוע'}\n"
-            f"🚛 *דגם:* {model_display}\n"
-            f"⚙️ *מנוע:* {clean(basic.get('degem_manoa')) or 'לא ידוע'}\n"
-            f"🔩 *נפח מנוע:* {clean(engine_capacity) or 'לא ידוע'} סמ\"ק\n"
-            f"🐎 *כוח סוס:* {horse_power} כ\"ס\n"
-            f"📅 *שנת ייצור:* `{clean(basic.get('shnat_yitzur')) or 'לא ידוע'}`\n"
-            f"🛣 *תאריך עלייה לכביש:* `{clean(basic.get('moed_aliya_lakvish')) or 'לא ידוע'}`\n"
-            f"⛽ *סוג דלק:* {clean(basic.get('sug_delek_nm')) or 'לא ידוע'}\n"
-            f"{mishkal_kolel_line}"
-            f"{mishkal_mitan_line}"
-            f"{grira_line}"
-            f"{tkina_line}"
-            f"{mispar_mekomot_line}"
-            f"📏 *קילומטראז':* `{history}`\n"
-            f"{reRegistration}"
-            f"♿ *תו נכה:* {disabled}\n"
-            f"{public_section}"
-            f"\nהופק על ידי @israelcarplatesbot"
-        )
-        return message
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 
+async def _send_markdown(bot, chat_id, message):
+    """Send admin-authored Markdown; if the Markdown is malformed, fall back to plain text."""
+    try:
+        await bot.send_message(chat_id=chat_id, text=message, parse_mode="Markdown")
+    except telegram_error.BadRequest as e:
+        if "parse" not in str(e).lower():
+            raise
+        await bot.send_message(chat_id=chat_id, text=message)
 
-    # --- רכב פרטי / מסחרי (כולל מוניות שנמצאות גם ב-public) ---
-    mispar_mekomot_private = clean(basic.get('mispar_mekomot'))
-    mispar_mekomot_private_line = f"💺 *מספר מקומות:* {mispar_mekomot_private}\n" if mispar_mekomot_private else ""
 
-    message = (
-        f"{dead_banner}"
-        f"{vehicle_emoji} *{vehicle_label}* {carId}\n"
-        f"🏭 *יצרן:* {clean(basic.get('tozeret_nm')) or 'לא ידוע'}\n"
-        f"🚘 *דגם:* {model_display}\n"
-        f"{yevu_line}"
-        f"⚙️ *מנוע:* {clean(basic.get('degem_manoa')) or 'לא ידוע'}\n"
-        f"🔩 *נפח מנוע:* {clean(engine_capacity) or 'לא ידוע'}\n"
-        f"🐎 *כוח סוס:* {horse_power} כ\"ס\n"
-        f"📅 *שנת ייצור:* `{clean(basic.get('shnat_yitzur')) or 'לא ידוע'}`\n"
-        f"🛣 *תאריך עלייה לכביש:* `{clean(basic.get('moed_aliya_lakvish')) or 'לא ידוע'}`\n"
-        f"🎨 *צבע:* {clean(basic.get('tzeva_rechev')) or 'לא ידוע'}\n"
-        f"⛽ *סוג דלק:* {clean(basic.get('sug_delek_nm')) or 'לא ידוע'}\n"
-        f"{mispar_mekomot_private_line}"
-        f"👤 *בעלות:* {clean(basic.get('baalut')) or 'לא ידוע'}\n"
-        f"📝 *תוקף רישום:* `{clean(basic.get('tokef_dt')) or 'לא ידוע'}`\n"
-        f"🔍 *מבחן אחרון:* `{clean(basic.get('mivchan_acharon_dt')) or 'לא ידוע'}`\n"
-        f"📏 *קילומטראז':* `{history}`\n"
-        f"{reRegistration}"
-        f"♿ *תו נכה:* {disabled}\n"
-        f"{public_section}"
-        f"\nהופק על ידי @israelcarplatesbot"
-    )
+def _plain(text):
+    """Strip HTML tags for plain-text logs."""
+    return html.unescape(re.sub(r"<[^>]+>", "", text))
 
-    return message
+
+async def _get_cached_or_fetch(plate):
+    data = result_cache.get(plate)
+    if data is None:
+        data = await getData(plate)
+        if data:
+            result_cache.set(plate, data)
+    return data
+
 
 # check the plate number in the API and send the result to the user
 async def check_plate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    
+
     # Ignore updates without a message (e.g., channel posts, edited messages, callbacks)
     if update.message is None or update.message.text is None:
         return
-    plate = update.message.text
+    # Accept common formats like "12-345-67" or "12 345 67"
+    plate = update.message.text.strip().replace("-", "").replace(" ", "")
     user = update.message.from_user
 
-    # check if plate is valid (between 6 and 8 numbers)
+    # check if plate is valid (between 3 and 8 digits)
     if not plate.isdigit() or len(plate) < 3 or len(plate) > 8:
         await update.message.reply_text(
            " אנא הזן מספר רכב תקין."
@@ -305,23 +136,61 @@ async def check_plate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await add_log(f"User {user.username} ({user.id}) entered an invalid message:", "lost", context)
         await update.message.forward(LOGS_CHANNEL_ID, disable_notification=True)
         return
-    
+
     await update.message.reply_chat_action("typing")
-    
-    data = await getData(plate)
-    
-    if  data == None:
+
+    try:
+        data = await getData(plate)
+    except DataSourceError:
+        await update.message.reply_text("המאגר הממשלתי אינו זמין כרגע, נסה שוב בעוד מספר דקות.")
+        await add_log(f"User {user.username} ({user.id}) checked plate {plate} but data.gov.il was unreachable.", "errors", context)
+        return
+
+    if data is None:
         await update.message.reply_text("לא נמצאו תוצאות למספר רכב זה.")
         await add_log(f"User {user.username} ({user.id}) checked plate number {plate} but no results were found.", "lost", context)
         await update.message.forward(LOGS_CHANNEL_ID, disable_notification=True)
-        return 
-  
-    result = json_to_message(data)
-                            
-    await update.message.reply_text(f"{result}", parse_mode="Markdown")
-    await add_log(f"User {user.username} ({user.id}) checked a plate: \n{result}", "plates", context)
+        return
 
-        
+    result_cache.set(data["plate"], data)
+    text, keyboard = build_view(data, "main")
+
+    await update.message.reply_text(
+        text, parse_mode=ParseMode.HTML, reply_markup=keyboard, link_preview_options=NO_PREVIEW
+    )
+    await add_log(f"User {user.username} ({user.id}) checked a plate: \n{_plain(text)}", "plates", context)
+
+
+# Inline keyboard handler — switches between summary/detail views by editing the same message
+async def on_view_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    try:
+        _, plate, view = query.data.split("|", 2)
+        plate = int(plate)
+    except (ValueError, AttributeError):
+        await query.answer()
+        return
+
+    try:
+        data = await _get_cached_or_fetch(plate)
+    except DataSourceError:
+        data = None
+    if not data:
+        await query.answer("הנתונים אינם זמינים כרגע, שלח את מספר הרכב שוב.", show_alert=True)
+        return
+
+    await query.answer()
+    text, keyboard = build_view(data, view)
+    try:
+        await query.edit_message_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=keyboard, link_preview_options=NO_PREVIEW
+        )
+    except telegram_error.BadRequest as e:
+        # Double-click on the same button -> "message is not modified"; safe to ignore
+        if "not modified" not in str(e).lower():
+            raise
+
+
 # /broadcast admin command - send a broadcast message to all users
 async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = " ".join(context.args)
@@ -346,7 +215,7 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     failed_users = []
     for user in users:
         try:
-            await context.bot.send_message(chat_id=user["id"], text=message, parse_mode="Markdown")
+            await _send_markdown(context.bot, user["id"], message)
             sent_count += 1
         except telegram_error.Forbidden:
             # Blocked or deactivated account — mark for removal, log later in bulk
@@ -355,7 +224,7 @@ async def broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             # Hit flood control mid-broadcast — wait, then retry this user once
             await asyncio.sleep(e.retry_after + 1)
             try:
-                await context.bot.send_message(chat_id=user["id"], text=message, parse_mode="Markdown")
+                await _send_markdown(context.bot, user["id"], message)
                 sent_count += 1
             except Exception:
                 failed_users.append(user["id"])
@@ -394,7 +263,7 @@ async def beta(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.forward(LOGS_CHANNEL_ID, disable_notification=True)
         return
 
-    await context.bot.send_message(chat_id=ADMIN_ID, text=message, parse_mode="Markdown")
+    await _send_markdown(context.bot, ADMIN_ID, message)
 
 
 # /cleanup admin command - remove users who have blocked the bot from the DB
@@ -448,6 +317,10 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     await add_log(f"Unhandled error: {error}", "errors", context)
 
 
+async def _on_shutdown(application: Application) -> None:
+    await close_session()
+
+
 # Main function to set up and start the bot
 def main():
     
@@ -456,7 +329,12 @@ def main():
         return
 
     # Create the application object
-    application = Application.builder().token(TELEGRAM_TOKEN).build()
+    application = (
+        Application.builder()
+        .token(TELEGRAM_TOKEN)
+        .post_shutdown(_on_shutdown)
+        .build()
+    )
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("broadcast", broadcast))
@@ -465,6 +343,7 @@ def main():
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, check_plate)
     )
+    application.add_handler(CallbackQueryHandler(on_view_button, pattern=r"^v\|"))
 
     # Register the global error handler
     application.add_error_handler(error_handler)
