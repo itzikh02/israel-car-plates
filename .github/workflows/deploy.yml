@@ -15,8 +15,18 @@ jobs:
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           script: |
+            set -e
             cd /opt/telegram-bots/israel-car-plates
             git fetch origin
             git checkout ${{ github.ref_name }}
             git pull origin ${{ github.ref_name }}
+            if [ -x ".botenv/bin/pip" ]; then
+              .botenv/bin/pip install -r requirements.txt
+            elif [ -x "venv/bin/pip" ]; then
+              venv/bin/pip install -r requirements.txt
+            elif [ -x ".venv/bin/pip" ]; then
+              .venv/bin/pip install -r requirements.txt
+            else
+              pip3 install -r requirements.txt
+            fi
             sudo systemctl restart israel-car-plates-bot
